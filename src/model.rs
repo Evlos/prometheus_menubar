@@ -1,0 +1,783 @@
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use gpui::Context;
+use serde::{Deserialize, Serialize};
+
+pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub prometheus_url: String,
+    pub metrics: Vec<MetricItem>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MetricItem {
+    pub metric: String,
+    pub overlay: OverlayConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub enabled: bool,
+    pub mode: Option<OverlayMode>,
+    pub field: String,
+    pub total_seconds: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayMode {
+    RemainingTime,
+}
+
+impl OverlayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayMode::RemainingTime => "剩余时间",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            OverlayMode::RemainingTime => {
+                "把叠加字段视为剩余秒数，根据总时间计算剩余时长与已过时间进度。"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background protocol
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum TrayEvent {
+    OpenSettings,
+    Refresh,
+    Quit,
+}
+
+#[derive(Clone, Debug)]
+pub enum NetCommand {
+    SetConfig {
+        url: String,
+        fields: Vec<String>,
+        reload_names: bool,
+    },
+    RefreshNow,
+}
+
+#[derive(Clone, Debug)]
+pub enum MetricValue {
+    Value { value: f64, series_count: usize },
+    NoData,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub enum AppEvent {
+    Tray(TrayEvent),
+    Names {
+        url: String,
+        result: Result<Vec<String>, String>,
+    },
+    Values {
+        url: String,
+        results: Vec<(String, MetricValue)>,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NamesState {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Error(String),
+}
+
+// ---------------------------------------------------------------------------
+// Config storage
+// ---------------------------------------------------------------------------
+
+pub fn config_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA")
+        && !appdata.trim().is_empty()
+    {
+        return PathBuf::from(appdata)
+            .join("PrometheusMenubar")
+            .join("config.json");
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg)
+            .join("prometheus-menubar")
+            .join("config.json");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("prometheus-menubar")
+            .join("config.json");
+    }
+    PathBuf::from("prometheus-menubar.json")
+}
+
+fn load_config(path: &PathBuf) -> (Config, Option<String>) {
+    match fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<Config>(&text) {
+            Ok(config) => (config, None),
+            Err(err) => (
+                Config::default(),
+                Some(format!("配置文件解析失败，已使用默认配置：{err}")),
+            ),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+        Err(err) => (
+            Config::default(),
+            Some(format!("配置文件读取失败，已使用默认配置：{err}")),
+        ),
+    }
+}
+
+pub fn normalize_url(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 Prometheus URL".to_string());
+    }
+    let mut parsed = url::Url::parse(trimmed)
+        .map_err(|_| "URL 格式无效，请输入以 http:// 或 https:// 开头的完整地址".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅支持 http:// 或 https:// 地址".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("URL 缺少主机名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("暂不支持在 URL 中携带用户名或密码".to_string());
+    }
+    if parsed.query().is_some() {
+        return Err("URL 不应包含查询参数".to_string());
+    }
+    parsed.set_fragment(None);
+    let mut normalized = parsed.to_string();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Ok(normalized)
+}
+
+// ---------------------------------------------------------------------------
+// Application state
+// ---------------------------------------------------------------------------
+
+pub struct AppState {
+    pub config: Config,
+    pub config_path: PathBuf,
+    pub names: Vec<String>,
+    pub names_state: NamesState,
+    pub values: HashMap<String, MetricValue>,
+    pub updated_at: Option<Instant>,
+    pub refreshing: bool,
+    pub save_error: Option<String>,
+    cmd_tx: Sender<NetCommand>,
+}
+
+impl AppState {
+    pub fn new(cmd_tx: Sender<NetCommand>) -> Self {
+        let path = config_path();
+        let (config, mut save_error) = load_config(&path);
+        let names_state = if config.prometheus_url.trim().is_empty() {
+            NamesState::Idle
+        } else {
+            NamesState::Loading
+        };
+        let persistent_error = save_error.take();
+        Self {
+            config,
+            config_path: path,
+            names: Vec::new(),
+            names_state,
+            values: HashMap::new(),
+            updated_at: None,
+            refreshing: false,
+            save_error: persistent_error,
+            cmd_tx,
+        }
+    }
+
+    pub fn fetch_fields(&self) -> Vec<String> {
+        let mut fields = BTreeSet::new();
+        for item in &self.config.metrics {
+            let name = item.metric.trim();
+            if !name.is_empty() {
+                fields.insert(name.to_string());
+            }
+            let overlay_field = item.overlay.field.trim();
+            if !overlay_field.is_empty() {
+                fields.insert(overlay_field.to_string());
+            }
+        }
+        fields.into_iter().collect()
+    }
+
+    pub fn item(&self, metric: &str) -> Option<&MetricItem> {
+        self.config
+            .metrics
+            .iter()
+            .find(|item| item.metric == metric)
+    }
+
+    pub fn has_metric(&self, metric: &str) -> bool {
+        self.config.metrics.iter().any(|item| item.metric == metric)
+    }
+
+    pub fn save(&mut self) {
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = self.config_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let json = serde_json::to_string_pretty(&self.config)
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+            let temp_path = self.config_path.with_extension("json.tmp");
+            fs::write(&temp_path, json)?;
+            fs::rename(&temp_path, &self.config_path)
+        })();
+        self.save_error = result.err().map(|err| format!("配置保存失败：{err}"));
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>, reload_names: bool) {
+        let url = self.config.prometheus_url.clone();
+        let fields = self.fetch_fields();
+        if url.is_empty() || fields.is_empty() {
+            self.refreshing = false;
+        } else if reload_names || self.updated_at.is_none() {
+            self.refreshing = true;
+        }
+        let _ = self.cmd_tx.send(NetCommand::SetConfig {
+            url,
+            fields,
+            reload_names,
+        });
+        cx.notify();
+    }
+
+    /// Called once after the worker thread has started, to kick off the first load.
+    pub fn sync_initial(&mut self, cx: &mut Context<Self>) {
+        if self.config.prometheus_url.trim().is_empty() {
+            cx.notify();
+            return;
+        }
+        self.sync(cx, false);
+    }
+
+    fn persist_and_sync(&mut self, cx: &mut Context<Self>) {
+        self.save();
+        self.sync(cx, false);
+    }
+
+    pub fn connect_url(&mut self, raw: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let normalized = normalize_url(raw)?;
+        self.config.prometheus_url = normalized.clone();
+        self.names.clear();
+        self.names_state = NamesState::Loading;
+        self.values.clear();
+        self.updated_at = None;
+        self.refreshing = !self.fetch_fields().is_empty();
+        self.save();
+        let fields = self.fetch_fields();
+        let _ = self.cmd_tx.send(NetCommand::SetConfig {
+            url: normalized,
+            fields,
+            reload_names: true,
+        });
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn refresh_now(&mut self, cx: &mut Context<Self>) {
+        if self.config.prometheus_url.trim().is_empty() {
+            return;
+        }
+        self.refreshing = true;
+        let _ = self.cmd_tx.send(NetCommand::RefreshNow);
+        cx.notify();
+    }
+
+    pub fn add_metric(&mut self, metric: &str, cx: &mut Context<Self>) -> bool {
+        let metric = metric.trim();
+        if metric.is_empty() || self.has_metric(metric) {
+            return false;
+        }
+        self.config.metrics.push(MetricItem {
+            metric: metric.to_string(),
+            overlay: OverlayConfig::default(),
+        });
+        self.persist_and_sync(cx);
+        true
+    }
+
+    pub fn remove_metric(&mut self, metric: &str, cx: &mut Context<Self>) -> bool {
+        let Some(index) = self
+            .config
+            .metrics
+            .iter()
+            .position(|item| item.metric == metric)
+        else {
+            return false;
+        };
+        self.config.metrics.remove(index);
+        self.persist_and_sync(cx);
+        true
+    }
+
+    pub fn update_overlay(
+        &mut self,
+        metric: &str,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut OverlayConfig),
+    ) -> bool {
+        let Some(item) = self
+            .config
+            .metrics
+            .iter_mut()
+            .find(|item| item.metric == metric)
+        else {
+            return false;
+        };
+        update(&mut item.overlay);
+        self.persist_and_sync(cx);
+        true
+    }
+
+    pub fn apply_names(
+        &mut self,
+        url: String,
+        result: Result<Vec<String>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if url != self.config.prometheus_url {
+            return;
+        }
+        match result {
+            Ok(mut names) => {
+                names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+                names.dedup();
+                self.names = names;
+                self.names_state = NamesState::Ready;
+            }
+            Err(err) => {
+                self.names_state = NamesState::Error(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_values(
+        &mut self,
+        url: String,
+        results: Vec<(String, MetricValue)>,
+        cx: &mut Context<Self>,
+    ) {
+        if url != self.config.prometheus_url {
+            return;
+        }
+        self.values = results.into_iter().collect();
+        self.updated_at = Some(Instant::now());
+        self.refreshing = false;
+        cx.notify();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metric autocomplete
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive "contains" search, with prefix matches ranked first.
+pub fn search_metric_names<'a>(names: &'a [String], query: &str) -> Vec<&'a str> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches: Vec<(u8, usize, &'a str)> = names
+        .iter()
+        .filter_map(|name| {
+            let lower = name.to_ascii_lowercase();
+            let position = lower.find(&query)?;
+            let rank = if position == 0 { 0 } else { 1 };
+            Some((rank, position, name.as_str()))
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+    });
+    matches.into_iter().map(|(_, _, name)| name).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Value and overlay presentation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub enum RawState<'a> {
+    Unconfigured,
+    Loading,
+    Value {
+        formatted: String,
+        series_count: usize,
+    },
+    NoData,
+    Error(&'a str),
+}
+
+pub fn raw_state<'a>(state: &'a AppState, metric: &str) -> RawState<'a> {
+    if state.config.prometheus_url.trim().is_empty() {
+        return RawState::Unconfigured;
+    }
+    match state.values.get(metric) {
+        None => RawState::Loading,
+        Some(MetricValue::Value {
+            value,
+            series_count,
+        }) => RawState::Value {
+            formatted: format_number(*value),
+            series_count: *series_count,
+        },
+        Some(MetricValue::NoData) => RawState::NoData,
+        Some(MetricValue::Error(err)) => RawState::Error(err),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RemainingTime {
+    pub remaining_text: String,
+    /// Percentage of the configured total window that has already elapsed (0..=100).
+    pub elapsed_pct: f32,
+}
+
+#[derive(Clone, Debug)]
+pub enum OverlayDisplay {
+    Disabled,
+    Incomplete { reason: &'static str },
+    Loading,
+    NoData,
+    Error(String),
+    Ready(RemainingTime),
+}
+
+pub fn compute_remaining(
+    raw_remaining_secs: f64,
+    fetched_at: Option<Instant>,
+    total_seconds: u64,
+    now: Instant,
+) -> RemainingTime {
+    let total = total_seconds.max(1) as f64;
+    let elapsed_since_fetch = fetched_at
+        .map(|at| now.saturating_duration_since(at).as_secs_f64())
+        .unwrap_or(0.0);
+    let remaining = if raw_remaining_secs.is_finite() {
+        (raw_remaining_secs - elapsed_since_fetch).max(0.0)
+    } else {
+        0.0
+    };
+    let elapsed = (total - remaining).clamp(0.0, total);
+    let elapsed_pct = (elapsed / total * 100.0) as f32;
+    RemainingTime {
+        remaining_text: format_duration(remaining),
+        elapsed_pct,
+    }
+}
+
+pub fn evaluate_overlay(
+    overlay: &OverlayConfig,
+    values: &HashMap<String, MetricValue>,
+    updated_at: Option<Instant>,
+    now: Instant,
+) -> OverlayDisplay {
+    if !overlay.enabled {
+        return OverlayDisplay::Disabled;
+    }
+    if overlay.field.trim().is_empty() {
+        return OverlayDisplay::Incomplete {
+            reason: "未选择叠加字段",
+        };
+    }
+    let Some(mode) = overlay.mode else {
+        return OverlayDisplay::Incomplete {
+            reason: "未选择叠加方式",
+        };
+    };
+    let total = match overlay.total_seconds {
+        Some(total) if total > 0 => total,
+        _ => {
+            return OverlayDisplay::Incomplete {
+                reason: "未设置总时间",
+            };
+        }
+    };
+
+    match mode {
+        OverlayMode::RemainingTime => match values.get(overlay.field.trim()) {
+            None => OverlayDisplay::Loading,
+            Some(MetricValue::Value { value, .. }) => {
+                OverlayDisplay::Ready(compute_remaining(*value, updated_at, total, now))
+            }
+            Some(MetricValue::NoData) => OverlayDisplay::NoData,
+            Some(MetricValue::Error(err)) => OverlayDisplay::Error(err.clone()),
+        },
+    }
+}
+
+fn trim_decimal(mut text: String) -> String {
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    text
+}
+
+fn with_thousands_separator(integer: &str) -> String {
+    let (sign, digits) = if let Some(rest) = integer.strip_prefix('-') {
+        ("-", rest)
+    } else {
+        ("", integer)
+    };
+    let mut result = String::with_capacity(integer.len() + integer.len() / 3);
+    result.push_str(sign);
+    let len = digits.len();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (len - index) % 3 == 0 {
+            result.push(',');
+        }
+        result.push(ch);
+    }
+    result
+}
+
+pub fn format_number(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_positive() {
+            "+Inf".to_string()
+        } else {
+            "-Inf".to_string()
+        };
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+
+    let abs = value.abs();
+    if abs >= 1e12 || abs < 1e-4 {
+        let text = format!("{value:.3e}");
+        return text;
+    }
+
+    let decimals = if abs >= 1.0 { 2 } else { 4 };
+    let formatted = format!("{value:.decimals$}");
+    let formatted = trim_decimal(formatted);
+    if abs < 1.0 {
+        return formatted;
+    }
+    match formatted.split_once('.') {
+        Some((integer, fraction)) => {
+            format!("{}.{}", with_thousands_separator(integer), fraction)
+        }
+        None => with_thousands_separator(&formatted),
+    }
+}
+
+/// Formats a duration in seconds similarly to the reference design's `duration formatting`.
+pub fn format_duration(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "0m".to_string();
+    }
+    let whole = seconds.floor() as u64;
+    if whole < 60 {
+        return format!("{}s", whole.max(1));
+    }
+    let total_minutes = whole / 60;
+    if total_minutes < 60 {
+        return format!("{}m", total_minutes);
+    }
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    if hours < 24 {
+        return if minutes == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{minutes}m")
+        };
+    }
+    let days = hours / 24;
+    let rest_hours = hours % 24;
+    if rest_hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d{rest_hours}h")
+    }
+}
+
+pub fn format_age(updated_at: Option<Instant>, now: Instant) -> String {
+    let Some(updated_at) = updated_at else {
+        return "尚未更新".to_string();
+    };
+    let secs = now.saturating_duration_since(updated_at).as_secs();
+    match secs {
+        0..=4 => "刚刚更新".to_string(),
+        5..=59 => format!("{secs} 秒前更新"),
+        60..=3599 => format!("{} 分钟前更新", secs / 60),
+        _ => format!("{} 小时前更新", secs / 3600),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_prometheus_urls() {
+        assert_eq!(
+            normalize_url("  https://prometheus.example.com/  ").unwrap(),
+            "https://prometheus.example.com"
+        );
+        assert_eq!(
+            normalize_url("http://localhost:9090/prometheus/").unwrap(),
+            "http://localhost:9090/prometheus"
+        );
+        assert!(normalize_url("").is_err());
+        assert!(normalize_url("ftp://example.com").is_err());
+        assert!(normalize_url("https://example.com?foo=bar").is_err());
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(0.0), "0m");
+        assert_eq!(format_duration(30.0), "30s");
+        assert_eq!(format_duration(15843.0), "4h24m");
+        assert_eq!(format_duration(18000.0), "5h");
+        assert_eq!(format_duration(7.0 * 24.0 * 3600.0), "7d");
+    }
+
+    #[test]
+    fn computes_remaining_time_overlay() {
+        let now = Instant::now();
+        let r = compute_remaining(15843.0, Some(now), 18000, now);
+        assert_eq!(r.remaining_text, "4h24m");
+        assert!((r.elapsed_pct - 11.983_333).abs() < 0.01);
+
+        // The countdown keeps ticking locally between Prometheus polls.
+        let later = now + Duration::from_secs(43);
+        let r = compute_remaining(15843.0, Some(now), 18000, later);
+        assert_eq!(r.remaining_text, "4h23m");
+
+        // Remaining values larger than the configured window clamp progress at 0%.
+        let r = compute_remaining(20000.0, Some(now), 18000, now);
+        assert_eq!(r.elapsed_pct, 0.0);
+    }
+
+    #[test]
+    fn evaluates_overlay_configuration_states() {
+        let values = HashMap::new();
+        let base = OverlayConfig {
+            enabled: true,
+            mode: Some(OverlayMode::RemainingTime),
+            field: "service_quota_5h_reset_seconds".into(),
+            total_seconds: Some(18000),
+        };
+        assert!(matches!(
+            evaluate_overlay(
+                &OverlayConfig {
+                    enabled: false,
+                    ..base.clone()
+                },
+                &values,
+                None,
+                Instant::now()
+            ),
+            OverlayDisplay::Disabled
+        ));
+        assert!(matches!(
+            evaluate_overlay(
+                &OverlayConfig {
+                    field: String::new(),
+                    ..base.clone()
+                },
+                &values,
+                None,
+                Instant::now()
+            ),
+            OverlayDisplay::Incomplete { .. }
+        ));
+        assert!(matches!(
+            evaluate_overlay(&base, &values, None, Instant::now()),
+            OverlayDisplay::Loading
+        ));
+        let mut values = HashMap::new();
+        values.insert(
+            base.field.clone(),
+            MetricValue::Value {
+                value: 15843.0,
+                series_count: 1,
+            },
+        );
+        let now = Instant::now();
+        match evaluate_overlay(&base, &values, Some(now), now) {
+            OverlayDisplay::Ready(r) => assert_eq!(r.remaining_text, "4h24m"),
+            other => panic!("expected ready overlay, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn search_ranks_prefix_matches_before_substring_matches() {
+        let names: Vec<String> = [
+            "service_quota_weekly_reset_seconds",
+            "pod_service_quota_5h_reset_seconds",
+            "service_quota_5h_remaining_percent",
+            "up",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let results = search_metric_names(&names, "SERVICE");
+        assert_eq!(results.len(), 3);
+        assert!(results[0].starts_with("service_"));
+        assert!(results[1].starts_with("service_"));
+        assert_eq!(results[2], "pod_service_quota_5h_reset_seconds");
+        assert!(search_metric_names(&names, "  ").is_empty());
+    }
+
+    #[test]
+    fn formats_metric_values() {
+        assert_eq!(format_number(18.0), "18");
+        assert_eq!(format_number(15843.717), "15,843.72");
+        assert_eq!(format_number(0.125), "0.125");
+        assert_eq!(format_number(f64::NAN), "NaN");
+    }
+}
