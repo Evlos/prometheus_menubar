@@ -18,7 +18,8 @@ const ITEM_W: f32 = 228.0;
 const ITEM_H: f32 = 48.0;
 const ITEM_GAP: f32 = 8.0;
 const PAD_X: f32 = 10.0;
-const PAD_Y: f32 = 8.0;
+const PAD_TOP: f32 = 2.0;
+const PAD_BOTTOM: f32 = 8.0;
 const LOGO_SIZE: f32 = 30.0;
 const PILL_GAP: f32 = 10.0;
 const DIVIDER_W: f32 = 1.0;
@@ -39,7 +40,7 @@ pub fn bar_layout(metric_count: usize) -> BarLayout {
     let grid_width = grid_cols as f32 * ITEM_W + grid_cols.saturating_sub(1) as f32 * ITEM_GAP;
     let grid_height = rows_count as f32 * ITEM_H + rows_count.saturating_sub(1) as f32 * ITEM_GAP;
     let pill_width = PAD_X * 2.0 + LOGO_SIZE + DIVIDER_W + grid_width + PILL_GAP * 2.0;
-    let pill_height = PAD_Y * 2.0 + grid_height;
+    let pill_height = PAD_TOP + PAD_BOTTOM + grid_height;
     BarLayout {
         window_width: pill_width,
         window_height: pill_height,
@@ -146,7 +147,7 @@ impl Render for BarView {
                 )
             }));
 
-        let divider_height = (pill_height - PAD_Y * 2.0) * 0.55;
+        let divider_height = (pill_height - PAD_TOP - PAD_BOTTOM) * 0.55;
         let pill = div()
             .id("bar-pill")
             .w(px(pill_width))
@@ -157,7 +158,8 @@ impl Render for BarView {
             .items_center()
             .gap(px(PILL_GAP))
             .px(px(PAD_X))
-            .py(px(PAD_Y))
+            .pt(px(PAD_TOP))
+            .pb(px(PAD_BOTTOM))
             .rounded(px(12.))
             .bg(theme.bar_bg)
             .border_1()
