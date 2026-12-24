@@ -222,11 +222,15 @@ fn render_item(index: usize, vm: &ItemVm, theme: &Theme) -> AnyElement {
         );
 
     if let Some(progress) = vm.main_bar {
+        // `.w_full()` inside the padded item stretches to the item edge, which
+        // puts the bar nearly flush with the pill border. Reserve a right inset
+        // so percentage bars end with the same visual margin as the card.
         item = item.child(
-            div()
-                .w_full()
-                .pt(px(5.))
-                .child(progress_visual(progress, theme, 8.)),
+            div().w_full().pt(px(5.)).flex().flex_row().child(
+                div()
+                    .w(px(ITEM_W - 16.0))
+                    .child(progress_visual(progress, theme, 8.)),
+            ),
         );
     } else {
         let footer_progress = match vm.progress {
