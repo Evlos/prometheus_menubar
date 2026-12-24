@@ -17,6 +17,8 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 #[serde(default)]
 pub struct Config {
     pub prometheus_url: String,
+    /// The floating taskbar strip starts hidden; users enable it from settings.
+    pub show_bar: bool,
     pub metrics: Vec<MetricItem>,
 }
 
@@ -24,7 +26,32 @@ pub struct Config {
 #[serde(default)]
 pub struct MetricItem {
     pub metric: String,
+    pub display_type: DisplayType,
     pub overlay: OverlayConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayType {
+    #[default]
+    Value,
+    Percentage,
+}
+
+impl DisplayType {
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayType::Value => "数值",
+            DisplayType::Percentage => "百分比",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            DisplayType::Value => DisplayType::Percentage,
+            DisplayType::Percentage => DisplayType::Value,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -328,9 +355,42 @@ impl AppState {
         }
         self.config.metrics.push(MetricItem {
             metric: metric.to_string(),
+            display_type: DisplayType::Value,
             overlay: OverlayConfig::default(),
         });
         self.persist_and_sync(cx);
+        true
+    }
+
+    pub fn set_show_bar(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.config.show_bar == show {
+            return;
+        }
+        self.config.show_bar = show;
+        self.save();
+        cx.notify();
+    }
+
+    pub fn set_display_type(
+        &mut self,
+        metric: &str,
+        display_type: DisplayType,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = self
+            .config
+            .metrics
+            .iter_mut()
+            .find(|item| item.metric == metric)
+        else {
+            return false;
+        };
+        if item.display_type == display_type {
+            return false;
+        }
+        item.display_type = display_type;
+        self.save();
+        cx.notify();
         true
     }
 
@@ -483,6 +543,46 @@ pub enum OverlayDisplay {
     NoData,
     Error(String),
     Ready(RemainingTime),
+}
+
+/// A single percentage bar, or two overlaid bars (quota used vs. elapsed time).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ProgressDisplay {
+    Single { fraction: f32 },
+    Dual { used: f32, elapsed: f32 },
+}
+
+/// Progress bar data when a metric uses the percentage display type.
+///
+/// A plain metric is treated as its own 0..=100 percentage. When overlaying
+/// "remaining time", the quota bar mirrors the reference design: it fills by used
+/// quota (`100 - remaining_percent`), while the time bar fills by elapsed
+/// time and stays visible behind the quota segment.
+pub fn percentage_progress(
+    metric: &str,
+    overlay: &OverlayConfig,
+    values: &HashMap<String, MetricValue>,
+    updated_at: Option<Instant>,
+    now: Instant,
+) -> Option<ProgressDisplay> {
+    let raw_fraction = match values.get(metric) {
+        Some(MetricValue::Value { value, .. }) if value.is_finite() => {
+            (*value).clamp(0.0, 100.0) as f32 / 100.0
+        }
+        _ => return None,
+    };
+    if !overlay.enabled {
+        return Some(ProgressDisplay::Single {
+            fraction: raw_fraction,
+        });
+    }
+    match evaluate_overlay(overlay, values, updated_at, now) {
+        OverlayDisplay::Ready(remaining) => Some(ProgressDisplay::Dual {
+            used: (1.0 - raw_fraction).clamp(0.0, 1.0),
+            elapsed: (remaining.elapsed_pct / 100.0).clamp(0.0, 1.0),
+        }),
+        _ => None,
+    }
 }
 
 pub fn compute_remaining(
@@ -779,5 +879,67 @@ mod tests {
         assert_eq!(format_number(15843.717), "15,843.72");
         assert_eq!(format_number(0.125), "0.125");
         assert_eq!(format_number(f64::NAN), "NaN");
+    }
+
+    #[test]
+    fn bar_and_display_defaults_are_safe_for_legacy_configs() {
+        let config: Config = serde_json::from_str(
+            r#"{"prometheus_url":"https://prom.example","metrics":[{"metric":"up"}]}"#,
+        )
+        .unwrap();
+        assert!(!config.show_bar);
+        assert_eq!(config.metrics[0].display_type, DisplayType::Value);
+    }
+
+    #[test]
+    fn computes_percentage_progress_for_raw_and_overlay_metrics() {
+        let now = Instant::now();
+        let mut values = HashMap::new();
+        values.insert(
+            "service_quota_5h_remaining_percent".into(),
+            MetricValue::Value {
+                value: 87.0,
+                series_count: 1,
+            },
+        );
+        values.insert(
+            "service_quota_5h_reset_seconds".into(),
+            MetricValue::Value {
+                value: 15750.0,
+                series_count: 1,
+            },
+        );
+
+        let plain = OverlayConfig::default();
+        assert_eq!(
+            percentage_progress(
+                "service_quota_5h_remaining_percent",
+                &plain,
+                &values,
+                Some(now),
+                now
+            ),
+            Some(ProgressDisplay::Single { fraction: 0.87 })
+        );
+
+        let overlay = OverlayConfig {
+            enabled: true,
+            mode: Some(OverlayMode::RemainingTime),
+            field: "service_quota_5h_reset_seconds".into(),
+            total_seconds: Some(18000),
+        };
+        match percentage_progress(
+            "service_quota_5h_remaining_percent",
+            &overlay,
+            &values,
+            Some(now),
+            now,
+        ) {
+            Some(ProgressDisplay::Dual { used, elapsed }) => {
+                assert!((used - 0.13).abs() < 0.0001);
+                assert!((elapsed - 0.125).abs() < 0.0001);
+            }
+            other => panic!("expected dual progress, got {other:?}"),
+        }
     }
 }

@@ -3,6 +3,7 @@ use gpui::{
     rgb, svg,
 };
 
+use crate::model::ProgressDisplay;
 use crate::theme::Theme;
 
 pub const ICON_SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
@@ -154,6 +155,45 @@ pub fn progress_bar(fraction: f32, theme: &Theme, height: f32) -> Div {
                 .rounded_full()
                 .bg(theme.accent),
         )
+}
+
+/// Renders a single bar, or two bars sharing one track. The second bar is
+/// the reference design's quota-used / elapsed-time comparison: the quota segment
+/// starts at the left, and the elapsed-time segment continues behind it.
+pub fn progress_visual(progress: ProgressDisplay, theme: &Theme, height: f32) -> Div {
+    match progress {
+        ProgressDisplay::Single { fraction } => progress_bar(fraction, theme, height),
+        ProgressDisplay::Dual { used, elapsed } => {
+            let used = used.clamp(0.0, 1.0);
+            let elapsed = elapsed.clamp(0.0, 1.0);
+            let time_tail = (elapsed - used).max(0.0);
+            div()
+                .w_full()
+                .h(px(height))
+                .rounded_full()
+                .bg(theme.bar_track)
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .h_full()
+                        .flex_none()
+                        .w(relative(used))
+                        .bg(theme.quota_bar),
+                )
+                .when(time_tail > 0.0, |this| {
+                    this.child(
+                        div()
+                            .h_full()
+                            .flex_none()
+                            .w(relative(time_tail))
+                            .bg(theme.time_bar),
+                    )
+                })
+                .child(div().h_full().flex_1())
+        }
+    }
 }
 
 pub fn chip(

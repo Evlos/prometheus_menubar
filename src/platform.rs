@@ -61,7 +61,6 @@ pub fn position_bar_window(
     logical_width: f32,
     logical_height: f32,
     scale: f32,
-    transparent_inset: f32,
     margin_right: f32,
     margin_bottom: f32,
 ) {
@@ -87,11 +86,10 @@ pub fn position_bar_window(
         let work: RECT = info.rcWork;
         let width = (logical_width * scale).round() as i32;
         let height = (logical_height * scale).round() as i32;
-        let inset = (transparent_inset * scale).round() as i32;
         let right_margin = (margin_right * scale).round() as i32;
         let bottom_margin = (margin_bottom * scale).round() as i32;
-        let mut x = work.right - width + inset - right_margin;
-        let mut y = work.bottom - height + inset - bottom_margin;
+        let mut x = work.right - width - right_margin;
+        let mut y = work.bottom - height - bottom_margin;
         if x < work.left {
             x = work.left;
         }
@@ -116,7 +114,6 @@ pub fn position_bar_window(
     _logical_width: f32,
     _logical_height: f32,
     _scale: f32,
-    _transparent_inset: f32,
     _margin_right: f32,
     _margin_bottom: f32,
 ) {

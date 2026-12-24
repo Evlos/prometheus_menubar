@@ -34,6 +34,9 @@ pub struct Theme {
     pub bar_bg: Rgba,
     pub bar_border: Rgba,
     pub bar_track: Rgba,
+    /// the reference design style bars: quota used (pink) and elapsed time (green).
+    pub quota_bar: Rgba,
+    pub time_bar: Rgba,
     pub popover_bg: Rgba,
 }
 
@@ -75,6 +78,8 @@ impl Theme {
             bar_bg: rgba(0xFFFFFFF0),
             bar_border: rgba(0x0000001C),
             bar_track: rgba(0x0000001F),
+            quota_bar: rgb(0xB83A8A),
+            time_bar: rgb(0x1D9B3C),
             popover_bg: rgba(0xFFFFFFF7),
         }
     }
@@ -109,6 +114,8 @@ impl Theme {
             bar_bg: rgba(0x2B2B2BF2),
             bar_border: rgba(0xFFFFFF1F),
             bar_track: rgba(0xFFFFFF24),
+            quota_bar: rgb(0xE77BC3),
+            time_bar: rgb(0x2EE74C),
             popover_bg: rgba(0x2B2B2BFA),
         }
     }

@@ -6,13 +6,14 @@ use gpui::{
 };
 
 use crate::model::{
-    AppState, NamesState, OverlayDisplay, OverlayMode, evaluate_overlay, search_metric_names,
+    AppState, DisplayType, NamesState, OverlayDisplay, OverlayMode, ProgressDisplay,
+    evaluate_overlay, percentage_progress, search_metric_names,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{MONO_FONT, Theme, UI_FONT, UI_FONT_DISPLAY};
 use crate::ui::{
     ICON_CHECK, ICON_CLOCK, ICON_LAYERS, ICON_SEARCH, chip, icon, primary_button, progress_bar,
-    section_label, switch,
+    progress_visual, section_label, status_dot, switch,
 };
 
 const MAX_SUGGESTIONS: usize = 8;
@@ -299,17 +300,38 @@ impl Render for OverlayView {
         let theme = Theme::for_window(window);
         let now = Instant::now();
 
-        let (overlay, preview, names_state, names_count, url_configured, suggestions, save_error) = {
+        let (
+            overlay,
+            preview,
+            preview_progress,
+            names_state,
+            names_count,
+            url_configured,
+            suggestions,
+            save_error,
+        ) = {
             let state = self.state.read(cx);
             let Some(item) = state.item(&self.metric) else {
                 return div().size_full().bg(theme.window_bg).into_any_element();
             };
             let overlay = item.overlay.clone();
+            let display_type = item.display_type;
 
             // Preview ignores the enabled flag so users can see the result before switching it on.
             let mut preview_config = overlay.clone();
             preview_config.enabled = true;
             let preview = evaluate_overlay(&preview_config, &state.values, state.updated_at, now);
+            let preview_progress = if display_type == DisplayType::Percentage {
+                percentage_progress(
+                    &item.metric,
+                    &preview_config,
+                    &state.values,
+                    state.updated_at,
+                    now,
+                )
+            } else {
+                None
+            };
 
             let suggestions = if self.suggestions_open {
                 let matches = search_metric_names(&state.names, &self.query);
@@ -331,6 +353,7 @@ impl Render for OverlayView {
             (
                 overlay.clone(),
                 preview,
+                preview_progress,
                 state.names_state.clone(),
                 state.names.len(),
                 !state.config.prometheus_url.trim().is_empty(),
@@ -734,35 +757,116 @@ impl Render for OverlayView {
             .child(total_section);
 
         let preview_content: AnyElement = match &preview {
-            OverlayDisplay::Ready(remaining) => div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
+            OverlayDisplay::Ready(remaining) => {
+                if let Some(progress) = preview_progress {
+                    let dual = matches!(progress, ProgressDisplay::Dual { .. });
+                    let right_label = if dual { "百分比显示" } else { "已过" };
+                    let mut card = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .font_family(UI_FONT_DISPLAY)
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(format!("剩余 {}", remaining.remaining_text)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(if dual {
+                                            right_label.to_string()
+                                        } else {
+                                            format!("{right_label} {:.0}%", remaining.elapsed_pct)
+                                        }),
+                                ),
+                        )
+                        .child(progress_visual(
+                            progress,
+                            &theme,
+                            if dual { 8. } else { 4. },
+                        ));
+                    if dual {
+                        card = card.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(14.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(status_dot(theme.quota_bar, 6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.text_muted)
+                                                .child("配额已用（100% − 指标百分比）"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(status_dot(theme.time_bar, 6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(theme.text_muted)
+                                                .child("已过时间"),
+                                        ),
+                                ),
+                        );
+                    }
+                    card.into_any_element()
+                } else {
                     div()
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
+                        .flex_col()
+                        .gap(px(6.))
                         .child(
                             div()
-                                .font_family(UI_FONT_DISPLAY)
-                                .text_size(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(format!("剩余 {}", remaining.remaining_text)),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .font_family(UI_FONT_DISPLAY)
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text)
+                                        .child(format!("剩余 {}", remaining.remaining_text)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(format!("已过 {:.0}%", remaining.elapsed_pct)),
+                                ),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_muted)
-                                .child(format!("已过 {:.0}%", remaining.elapsed_pct)),
-                        ),
-                )
-                .child(progress_bar(remaining.elapsed_pct / 100.0, &theme, 4.))
-                .into_any_element(),
+                        .child(progress_bar(remaining.elapsed_pct / 100.0, &theme, 4.))
+                        .into_any_element()
+                }
+            }
             OverlayDisplay::Incomplete { reason } => div()
                 .text_size(px(12.))
                 .text_color(theme.warning)
@@ -824,7 +928,7 @@ impl Render for OverlayView {
                     div()
                         .text_size(px(11.5))
                         .text_color(theme.warning)
-                        .child("叠加尚未开启，任务栏条仍会显示原始指标值。"),
+                        .child("叠加尚未开启，任务栏条仍会显示原始指标。"),
                 )
             });
 

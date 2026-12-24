@@ -7,14 +7,15 @@ use gpui::{
 
 use crate::app_controller::{WindowSlots, open_overlay_window};
 use crate::model::{
-    AppState, MetricItem, NamesState, OverlayDisplay, RawState, evaluate_overlay, format_age,
-    raw_state, search_metric_names,
+    AppState, DisplayType, MetricItem, NamesState, OverlayDisplay, ProgressDisplay, RawState,
+    evaluate_overlay, format_age, percentage_progress, raw_state, search_metric_names,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{MONO_FONT, Theme, UI_FONT, UI_FONT_DISPLAY};
 use crate::ui::{
     ICON_CHART, ICON_GLOBE, ICON_LAYERS, ICON_REFRESH, ICON_SEARCH, ICON_TRASH, app_logo, card,
-    chip, icon, primary_button, progress_bar, section_label, status_dot, subtle_icon_button,
+    chip, icon, primary_button, progress_visual, section_label, status_dot, subtle_icon_button,
+    switch,
 };
 
 const MAX_SUGGESTIONS: usize = 8;
@@ -33,13 +34,14 @@ struct Notice {
 
 struct RowVm {
     metric: String,
+    display_type: DisplayType,
     detail: String,
     detail_is_error: bool,
     value: String,
     value_sub: String,
     value_color: Rgba,
     sub_color: Rgba,
-    progress: Option<f32>,
+    progress: Option<ProgressDisplay>,
     overlay_enabled: bool,
     dot: Rgba,
 }
@@ -256,6 +258,24 @@ impl SettingsView {
         self.state.update(cx, |state, cx| state.refresh_now(cx));
     }
 
+    fn toggle_show_bar(&mut self, cx: &mut Context<Self>) {
+        let current = self.state.read(cx).config.show_bar;
+        self.state
+            .update(cx, |state, cx| state.set_show_bar(!current, cx));
+    }
+
+    fn toggle_display(&mut self, metric: &str, cx: &mut Context<Self>) {
+        let current = self
+            .state
+            .read(cx)
+            .item(metric)
+            .map(|item| item.display_type)
+            .unwrap_or_default();
+        self.state.update(cx, |state, cx| {
+            state.set_display_type(metric, current.toggle(), cx);
+        });
+    }
+
     fn open_overlay(&mut self, metric: String, window: &mut Window, cx: &mut Context<Self>) {
         let state = self.state.clone();
         let slots = self.slots.clone();
@@ -285,6 +305,7 @@ impl Render for SettingsView {
             names_count,
             suggestions,
             total_matches,
+            show_bar,
         ) = {
             let state = self.state.read(cx);
             let rows: Vec<RowVm> = state
@@ -355,6 +376,7 @@ impl Render for SettingsView {
                 state.names.len(),
                 suggestions,
                 total_matches,
+                state.config.show_bar,
             )
         };
 
@@ -637,10 +659,21 @@ impl Render for SettingsView {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
                     .flex_none()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child("数值会叠加显示在任务栏上方"),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .child("悬浮窗"),
+                    )
+                    .child(
+                        switch("show-bar-switch", show_bar, &theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_show_bar(cx))),
+                    ),
             );
 
         let list_content: AnyElement = if row_elements.is_empty() {
@@ -756,10 +789,20 @@ fn render_metric_row(
 ) -> AnyElement {
     let overlay_metric = vm.metric.clone();
     let remove_metric = vm.metric.clone();
+    let display_metric = vm.metric.clone();
     let overlay_enabled = vm.overlay_enabled;
+    let display_type = vm.display_type;
+    let percentage_selected = display_type == DisplayType::Percentage;
 
     let progress = match vm.progress {
-        Some(fraction) => progress_bar(fraction, theme, 3.),
+        Some(progress) => {
+            let height = if matches!(progress, ProgressDisplay::Dual { .. }) {
+                6.
+            } else {
+                3.
+            };
+            progress_visual(progress, theme, height)
+        }
         None => div().h(px(3.)).w_full(),
     };
 
@@ -768,7 +811,7 @@ fn render_metric_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(12.))
+        .gap(px(10.))
         .p(px(12.))
         .rounded(px(8.))
         .bg(theme.row_bg)
@@ -822,7 +865,7 @@ fn render_metric_row(
         )
         .child(
             div()
-                .w(px(196.))
+                .w(px(176.))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -859,7 +902,7 @@ fn render_metric_row(
             div()
                 .id(("overlay-btn", index))
                 .h(px(34.))
-                .px(px(12.))
+                .px(px(10.))
                 .flex_none()
                 .flex()
                 .flex_row()
@@ -905,6 +948,55 @@ fn render_metric_row(
                 ),
         )
         .child(
+            div()
+                .id(("display-btn", index))
+                .h(px(34.))
+                .px(px(10.))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .bg(if percentage_selected {
+                    theme.selected_bg
+                } else {
+                    theme.control_bg
+                })
+                .border_1()
+                .border_color(if percentage_selected {
+                    theme.accent
+                } else {
+                    theme.control_border
+                })
+                .hover(|style| style.bg(theme.control_hover))
+                .active(|style| style.opacity(0.86))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_display(&display_metric, cx);
+                }))
+                .child(icon(
+                    ICON_CHART,
+                    if percentage_selected {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    },
+                    14.,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if percentage_selected {
+                            theme.accent
+                        } else {
+                            theme.text
+                        })
+                        .child(format!("显示：{}", display_type.label())),
+                ),
+        )
+        .child(
             subtle_icon_button(
                 ("remove-btn", index),
                 ICON_TRASH,
@@ -923,11 +1015,20 @@ fn render_metric_row(
 fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> RowVm {
     let metric = item.metric.clone();
     let overlay = &item.overlay;
+    let display_type = item.display_type;
+    let percent_progress =
+        percentage_progress(&item.metric, overlay, &state.values, state.updated_at, now);
+    let percent_progress = if display_type == DisplayType::Percentage {
+        percent_progress
+    } else {
+        None
+    };
 
     match evaluate_overlay(overlay, &state.values, state.updated_at, now) {
         OverlayDisplay::Disabled => match raw_state(state, &item.metric) {
             RawState::Unconfigured => RowVm {
                 metric,
+                display_type,
                 detail: "请先配置 Prometheus 服务器".into(),
                 detail_is_error: false,
                 value: "—".into(),
@@ -940,6 +1041,7 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
             },
             RawState::Loading => RowVm {
                 metric,
+                display_type,
                 detail: "原始指标 · 等待首次刷新".into(),
                 detail_is_error: false,
                 value: "—".into(),
@@ -955,6 +1057,7 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
                 series_count,
             } => RowVm {
                 metric,
+                display_type,
                 detail: if series_count > 1 {
                     format!("原始指标 · {series_count} 条序列求和")
                 } else {
@@ -969,12 +1072,13 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
                 },
                 value_color: theme.text,
                 sub_color: theme.text_muted,
-                progress: None,
+                progress: percent_progress,
                 overlay_enabled: false,
                 dot: theme.success,
             },
             RawState::NoData => RowVm {
                 metric,
+                display_type,
                 detail: "Prometheus 当前没有返回该指标的数据".into(),
                 detail_is_error: false,
                 value: "—".into(),
@@ -987,6 +1091,7 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
             },
             RawState::Error(err) => RowVm {
                 metric,
+                display_type,
                 detail: err.to_string(),
                 detail_is_error: true,
                 value: "—".into(),
@@ -1000,54 +1105,59 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
         },
         OverlayDisplay::Incomplete { reason } => RowVm {
             metric,
+            display_type,
             detail: format!("{reason} · 点击右侧 Metric叠加 完成配置"),
             detail_is_error: false,
             value: "—".into(),
             value_sub: "叠加未完成".into(),
             value_color: theme.text_secondary,
             sub_color: theme.warning,
-            progress: Some(0.0),
+            progress: Some(ProgressDisplay::Single { fraction: 0.0 }),
             overlay_enabled: true,
             dot: theme.warning,
         },
         OverlayDisplay::Loading => RowVm {
             metric,
+            display_type,
             detail: format!("叠加字段 {} · 等待数据", overlay.field.trim()),
             detail_is_error: false,
             value: "—".into(),
             value_sub: "加载中".into(),
             value_color: theme.text_secondary,
             sub_color: theme.text_muted,
-            progress: Some(0.0),
+            progress: Some(ProgressDisplay::Single { fraction: 0.0 }),
             overlay_enabled: true,
             dot: theme.accent,
         },
         OverlayDisplay::NoData => RowVm {
             metric,
+            display_type,
             detail: format!("叠加字段 {} 暂无数据", overlay.field.trim()),
             detail_is_error: false,
             value: "—".into(),
             value_sub: "无数据".into(),
             value_color: theme.text_secondary,
             sub_color: theme.warning,
-            progress: Some(0.0),
+            progress: Some(ProgressDisplay::Single { fraction: 0.0 }),
             overlay_enabled: true,
             dot: theme.warning,
         },
         OverlayDisplay::Error(err) => RowVm {
             metric,
+            display_type,
             detail: format!("叠加字段 {}：{err}", overlay.field.trim()),
             detail_is_error: true,
             value: "—".into(),
             value_sub: "获取失败".into(),
             value_color: theme.danger,
             sub_color: theme.danger,
-            progress: Some(0.0),
+            progress: Some(ProgressDisplay::Single { fraction: 0.0 }),
             overlay_enabled: true,
             dot: theme.danger,
         },
         OverlayDisplay::Ready(remaining) => RowVm {
             metric,
+            display_type,
             detail: format!(
                 "叠加字段 {} · 总时间 {} 秒",
                 overlay.field.trim(),
@@ -1058,7 +1168,9 @@ fn row_vm(item: &MetricItem, state: &AppState, now: Instant, theme: &Theme) -> R
             value_sub: format!("已过 {:.0}%", remaining.elapsed_pct),
             value_color: theme.text,
             sub_color: theme.text_muted,
-            progress: Some(remaining.elapsed_pct / 100.0),
+            progress: percent_progress.or(Some(ProgressDisplay::Single {
+                fraction: remaining.elapsed_pct / 100.0,
+            })),
             overlay_enabled: true,
             dot: theme.success,
         },

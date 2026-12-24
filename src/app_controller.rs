@@ -7,7 +7,7 @@ use gpui::{
     WindowKind, WindowOptions, point, prelude::*, px, size,
 };
 
-use crate::bar::{BAR_MARGIN_BOTTOM, BAR_MARGIN_RIGHT, BarView, SHADOW_PAD, bar_layout};
+use crate::bar::{BAR_MARGIN_BOTTOM, BAR_MARGIN_RIGHT, BarView, bar_layout};
 use crate::model::{AppEvent, AppState, TrayEvent};
 use crate::network;
 use crate::overlay::OverlayView;
@@ -15,7 +15,7 @@ use crate::platform;
 use crate::settings::SettingsView;
 use crate::tray::{self, TrayHandle};
 
-pub const SETTINGS_SIZE: (f32, f32) = (880.0, 720.0);
+pub const SETTINGS_SIZE: (f32, f32) = (1000.0, 720.0);
 pub const OVERLAY_SIZE: (f32, f32) = (540.0, 720.0);
 
 #[derive(Clone, Default)]
@@ -118,7 +118,14 @@ pub fn start_app(cx: &mut App) {
 }
 
 async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &WindowSlots) {
-    let count = cx.update(|cx| state.read(cx).config.metrics.len());
+    let count = cx.update(|cx| {
+        let state = state.read(cx);
+        if state.config.show_bar {
+            state.config.metrics.len()
+        } else {
+            0
+        }
+    });
     let existing = slots.bar.borrow().clone();
 
     if count == 0 {
@@ -148,9 +155,8 @@ async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &Wi
         if let Some(display) = cx.primary_display() {
             let visible = display.visible_bounds();
             let origin = point(
-                visible.right() - px(layout.window_width) + px(SHADOW_PAD) - px(BAR_MARGIN_RIGHT),
-                visible.bottom() - px(layout.window_height) + px(SHADOW_PAD)
-                    - px(BAR_MARGIN_BOTTOM),
+                visible.right() - px(layout.window_width) - px(BAR_MARGIN_RIGHT),
+                visible.bottom() - px(layout.window_height) - px(BAR_MARGIN_BOTTOM),
             );
             Bounds::new(origin, window_size)
         } else {
@@ -188,7 +194,6 @@ async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &Wi
                         layout.window_width,
                         layout.window_height,
                         window.scale_factor(),
-                        SHADOW_PAD,
                         BAR_MARGIN_RIGHT,
                         BAR_MARGIN_BOTTOM,
                     );
