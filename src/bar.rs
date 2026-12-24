@@ -215,6 +215,7 @@ fn render_item(index: usize, vm: &ItemVm, theme: &Theme) -> AnyElement {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .top(px(-2.))
                         .font_family(UI_FONT)
                         .text_size(px(11.))
                         .text_color(theme.text_secondary)
@@ -228,11 +229,17 @@ fn render_item(index: usize, vm: &ItemVm, theme: &Theme) -> AnyElement {
         // puts the bar nearly flush with the pill border. Reserve a right inset
         // so percentage bars end with the same visual margin as the card.
         item = item.child(
-            div().w_full().pt(px(5.)).flex().flex_row().child(
-                div()
-                    .w(px(ITEM_W - 16.0))
-                    .child(progress_visual(progress, theme, 8.)),
-            ),
+            div()
+                .w_full()
+                .pt(px(5.))
+                .top(px(-2.))
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .w(px(ITEM_W - 16.0))
+                        .child(progress_visual(progress, theme, 8.)),
+                ),
         );
     } else {
         let footer_progress = match vm.progress {
