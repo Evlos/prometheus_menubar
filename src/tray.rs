@@ -1,3 +1,9 @@
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrayContent {
+    Brand,
+    Indicator { text: String, tooltip: String },
+}
+
 #[cfg(not(windows))]
 use crate::model::AppEvent;
 
@@ -7,6 +13,7 @@ pub struct TrayHandle;
 #[cfg(not(windows))]
 impl TrayHandle {
     pub fn shutdown(&mut self) {}
+    pub fn set_content(&self, _content: TrayContent) {}
 }
 
 #[cfg(not(windows))]
@@ -19,16 +26,17 @@ mod windows_tray {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Sender};
+    use std::sync::{LazyLock, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -40,16 +48,25 @@ mod windows_tray {
     };
 
     use crate::model::{AppEvent, TrayEvent};
+    use crate::tray::TrayContent;
 
     const TRAY_UID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_UPDATE: u32 = WM_APP + 2;
     const MENU_OPEN: u32 = 1;
     const MENU_REFRESH: u32 = 2;
     const MENU_QUIT: u32 = 3;
+    const DEFAULT_TOOLTIP: &str = "Prometheus Menubar\n双击打开设置";
 
     static TRAY_TX: OnceLock<async_channel::Sender<AppEvent>> = OnceLock::new();
     static TRAY_HICON: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+    static PENDING_CONTENT: LazyLock<Mutex<Option<TrayContent>>> =
+        LazyLock::new(|| Mutex::new(None));
+    static CURRENT_TOOLTIP: LazyLock<Mutex<String>> =
+        LazyLock::new(|| Mutex::new(DEFAULT_TOOLTIP.to_string()));
+    static RENDERED_TEXT: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -81,6 +98,15 @@ mod windows_tray {
                     PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
                 }
                 let _ = thread.join();
+            }
+        }
+
+        pub fn set_content(&self, content: TrayContent) {
+            if let Ok(mut pending) = PENDING_CONTENT.lock() {
+                *pending = Some(content);
+            }
+            unsafe {
+                PostMessageW(self.hwnd as HWND, WM_TRAY_UPDATE, 0, 0);
             }
         }
     }
@@ -167,7 +193,7 @@ mod windows_tray {
                 return;
             }
             TRAY_HICON.store(hicon as isize, Ordering::Relaxed);
-            add_tray_icon(hwnd, hicon);
+            add_tray_icon(hwnd, hicon, DEFAULT_TOOLTIP);
 
             let _ = init_tx.send(Ok(hwnd as isize));
 
@@ -184,7 +210,7 @@ mod windows_tray {
         }
     }
 
-    fn notify_icon_data(hwnd: HWND, hicon: *mut c_void) -> NOTIFYICONDATAW {
+    fn notify_icon_data(hwnd: HWND, hicon: *mut c_void, tooltip: &str) -> NOTIFYICONDATAW {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -194,12 +220,12 @@ mod windows_tray {
             hIcon: hicon,
             ..Default::default()
         };
-        fill_wide(&mut data.szTip, "Prometheus Menubar\n双击打开设置");
+        fill_wide(&mut data.szTip, tooltip);
         data
     }
 
-    fn add_tray_icon(hwnd: HWND, hicon: *mut c_void) {
-        let data = notify_icon_data(hwnd, hicon);
+    fn add_tray_icon(hwnd: HWND, hicon: *mut c_void, tooltip: &str) {
+        let data = notify_icon_data(hwnd, hicon, tooltip);
         unsafe {
             Shell_NotifyIconW(NIM_ADD, &data);
         }
@@ -207,12 +233,69 @@ mod windows_tray {
 
     fn delete_tray_icon(hwnd: HWND) {
         let hicon = TRAY_HICON.swap(0, Ordering::Relaxed) as *mut c_void;
-        let data = notify_icon_data(hwnd, hicon);
+        let tooltip = CURRENT_TOOLTIP
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_else(|_| DEFAULT_TOOLTIP.to_string());
+        let data = notify_icon_data(hwnd, hicon, &tooltip);
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &data);
             if !hicon.is_null() {
                 DestroyIcon(hicon);
             }
+        }
+    }
+
+    fn apply_tray_content(hwnd: HWND, content: TrayContent) {
+        let (text, tooltip) = match content {
+            TrayContent::Brand => (None, DEFAULT_TOOLTIP.to_string()),
+            TrayContent::Indicator { text, tooltip } => (Some(text), tooltip),
+        };
+        let text_changed = RENDERED_TEXT
+            .lock()
+            .map(|mut slot| {
+                if *slot == text {
+                    false
+                } else {
+                    *slot = text.clone();
+                    true
+                }
+            })
+            .unwrap_or(false);
+
+        let old_icon = TRAY_HICON.load(Ordering::Relaxed) as *mut c_void;
+        let hicon = if text_changed {
+            let new_icon = match &text {
+                Some(text) => create_text_icon(text),
+                None => create_tray_icon(),
+            };
+            if new_icon.is_null() {
+                return;
+            }
+            new_icon
+        } else {
+            old_icon
+        };
+        if hicon.is_null() {
+            return;
+        }
+
+        let data = notify_icon_data(hwnd, hicon, &tooltip);
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 {
+                Shell_NotifyIconW(NIM_ADD, &data);
+            }
+        }
+        if text_changed {
+            TRAY_HICON.store(hicon as isize, Ordering::Relaxed);
+            if !old_icon.is_null() {
+                unsafe {
+                    DestroyIcon(old_icon);
+                }
+            }
+        }
+        if let Ok(mut slot) = CURRENT_TOOLTIP.lock() {
+            *slot = tooltip;
         }
     }
 
@@ -226,12 +309,26 @@ mod windows_tray {
         if taskbar_created != 0 && msg == taskbar_created {
             let hicon = TRAY_HICON.load(Ordering::Relaxed) as *mut c_void;
             if !hicon.is_null() {
-                add_tray_icon(hwnd, hicon);
+                let tooltip = CURRENT_TOOLTIP
+                    .lock()
+                    .map(|value| value.clone())
+                    .unwrap_or_else(|_| DEFAULT_TOOLTIP.to_string());
+                add_tray_icon(hwnd, hicon, &tooltip);
             }
             return 0;
         }
 
         match msg {
+            WM_TRAY_UPDATE => {
+                let content = PENDING_CONTENT
+                    .lock()
+                    .ok()
+                    .and_then(|mut pending| pending.take());
+                if let Some(content) = content {
+                    apply_tray_content(hwnd, content);
+                }
+                0
+            }
             WM_TRAY_CALLBACK => {
                 let mouse_message = (lparam as u32) & 0xFFFF;
                 match mouse_message {
@@ -344,9 +441,95 @@ mod windows_tray {
         )
     }
 
+    struct TextLayout {
+        glyphs: Vec<[u8; 5]>,
+        scale: f32,
+        origin_x: f32,
+        origin_y: f32,
+    }
+
+    fn glyph_rows(ch: char) -> Option<[u8; 5]> {
+        let rows = match ch {
+            '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+            '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+            '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+            '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+            '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+            '5' | 'S' => [0b111, 0b100, 0b111, 0b001, 0b111],
+            '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+            '7' => [0b111, 0b001, 0b001, 0b001, 0b001],
+            '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+            '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+            '%' => [0b101, 0b001, 0b010, 0b100, 0b101],
+            '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+            '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
+            'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+            'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+            'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+            'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+            'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+            'G' => [0b111, 0b100, 0b101, 0b101, 0b111],
+            'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+            'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+            _ => return None,
+        };
+        Some(rows)
+    }
+
+    fn text_layout(text: &str) -> Option<TextLayout> {
+        let glyphs: Vec<[u8; 5]> = text
+            .chars()
+            .map(|ch| ch.to_ascii_uppercase())
+            .take(5)
+            .map(glyph_rows)
+            .collect::<Option<Vec<_>>>()?;
+        if glyphs.is_empty() {
+            return None;
+        }
+        let count = glyphs.len() as f32;
+        let scale = (28.0 / (4.0 * count - 1.0)).min(3.4);
+        let width = (4.0 * count - 1.0) * scale;
+        let height = 5.0 * scale;
+        Some(TextLayout {
+            glyphs,
+            scale,
+            origin_x: (32.0 - width) / 2.0,
+            origin_y: (32.0 - height) / 2.0,
+        })
+    }
+
+    fn text_hit(layout: &TextLayout, x: f32, y: f32) -> bool {
+        let gx = (x - layout.origin_x) / layout.scale;
+        let gy = (y - layout.origin_y) / layout.scale;
+        if gx < 0.0 || gy < 0.0 {
+            return false;
+        }
+        let cell_x = gx.floor() as i32;
+        let row = gy.floor() as i32;
+        if !(0..5).contains(&row) {
+            return false;
+        }
+        let glyph_index = (cell_x / 4) as usize;
+        let column = cell_x % 4;
+        if glyph_index >= layout.glyphs.len() || column >= 3 {
+            return false;
+        }
+        let bits = layout.glyphs[glyph_index][row as usize];
+        (bits >> (2 - column)) & 1 == 1
+    }
+
     fn create_tray_icon() -> *mut c_void {
+        create_icon_with_text(None)
+    }
+
+    fn create_text_icon(text: &str) -> *mut c_void {
+        create_icon_with_text(Some(text))
+    }
+
+    fn create_icon_with_text(text: Option<&str>) -> *mut c_void {
         const SIZE: usize = 32;
         const SAMPLES: usize = 4;
+        let layout = text.and_then(text_layout);
         let mut xor = vec![0u8; SIZE * SIZE * 4];
         let mut and_mask = vec![0u8; SIZE * SIZE / 8];
 
@@ -363,7 +546,13 @@ mod windows_tray {
                         if !inside_tile(fx, fy) {
                             continue;
                         }
-                        let (r, g, b) = if inside_bars(fx, fy) {
+                        let (r, g, b) = if let Some(layout) = &layout {
+                            if text_hit(layout, fx, fy) {
+                                (255, 255, 255)
+                            } else {
+                                tile_color(fx, fy)
+                            }
+                        } else if inside_bars(fx, fy) {
                             (255, 255, 255)
                         } else {
                             tile_color(fx, fy)

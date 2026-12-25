@@ -835,6 +835,210 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayIndicator {
+    pub text: String,
+    pub tooltip: String,
+}
+
+fn raw_detail_for_tray(
+    config: &Config,
+    values: &HashMap<String, MetricValue>,
+    metric: &str,
+) -> String {
+    if config.prometheus_url.trim().is_empty() {
+        return "未连接".to_string();
+    }
+    match values.get(metric) {
+        None => "加载中".to_string(),
+        Some(MetricValue::NoData) => "无数据".to_string(),
+        Some(MetricValue::Error(err)) => format!("获取失败：{err}"),
+        Some(MetricValue::Value { .. }) => "无效数值".to_string(),
+    }
+}
+
+fn overlay_detail_for_tray(display: &OverlayDisplay) -> String {
+    match display {
+        OverlayDisplay::Disabled => "未启用叠加".to_string(),
+        OverlayDisplay::Incomplete { reason } => (*reason).to_string(),
+        OverlayDisplay::Loading => "等待叠加字段数据".to_string(),
+        OverlayDisplay::NoData => "叠加字段无数据".to_string(),
+        OverlayDisplay::Error(err) => format!("叠加字段获取失败：{err}"),
+        OverlayDisplay::Ready(_) => String::new(),
+    }
+}
+
+/// Returns the icon text and tooltip for the tray when the floating bar is off.
+///
+/// The most recently added metric is used. Percentage display shows the primary
+/// progress percentage; value display shows the overlay result when enabled,
+/// otherwise the raw metric value.
+pub fn tray_indicator(
+    config: &Config,
+    values: &HashMap<String, MetricValue>,
+    updated_at: Option<Instant>,
+    now: Instant,
+) -> Option<TrayIndicator> {
+    if config.show_bar {
+        return None;
+    }
+    let item = config.metrics.last()?;
+
+    let (text, detail) = if item.display_type == DisplayType::Percentage {
+        match percentage_progress(&item.metric, &item.overlay, values, updated_at, now) {
+            Some(ProgressDisplay::Single { fraction }) => {
+                let pct = fraction * 100.0;
+                (format!("{pct:.0}%"), format!("{} · {pct:.1}%", item.metric))
+            }
+            Some(ProgressDisplay::Dual { used, elapsed }) => {
+                let mut detail = format!(
+                    "{} · 已用 {:.0}% · 已过 {:.0}%",
+                    item.metric,
+                    used * 100.0,
+                    elapsed * 100.0
+                );
+                if let OverlayDisplay::Ready(remaining) =
+                    evaluate_overlay(&item.overlay, values, updated_at, now)
+                {
+                    detail.push_str(&format!(" · 剩余 {}", remaining.remaining_text));
+                }
+                (format!("{:.0}%", used * 100.0), detail)
+            }
+            None => {
+                let overlay = evaluate_overlay(&item.overlay, values, updated_at, now);
+                let detail = if !item.overlay.enabled {
+                    raw_detail_for_tray(config, values, &item.metric)
+                } else {
+                    match overlay {
+                        OverlayDisplay::Ready(_) => "指标值暂无数据".to_string(),
+                        other => overlay_detail_for_tray(&other),
+                    }
+                };
+                ("--".to_string(), format!("{} · {detail}", item.metric))
+            }
+        }
+    } else if item.overlay.enabled {
+        match evaluate_overlay(&item.overlay, values, updated_at, now) {
+            OverlayDisplay::Ready(remaining) => {
+                let text = simplify_duration_for_tray(&remaining.remaining_text);
+                let detail = format!(
+                    "{} · 剩余 {}（已过 {:.0}%）",
+                    item.metric, remaining.remaining_text, remaining.elapsed_pct
+                );
+                (text, detail)
+            }
+            other => (
+                "--".to_string(),
+                format!("{} · {}", item.metric, overlay_detail_for_tray(&other)),
+            ),
+        }
+    } else {
+        match values.get(&item.metric) {
+            Some(MetricValue::Value { value, .. }) if value.is_finite() => (
+                format_tray_value(*value),
+                format!("{} · {}", item.metric, format_number(*value)),
+            ),
+            _ => (
+                "--".to_string(),
+                format!(
+                    "{} · {}",
+                    item.metric,
+                    raw_detail_for_tray(config, values, &item.metric)
+                ),
+            ),
+        }
+    };
+
+    Some(TrayIndicator {
+        text,
+        tooltip: format!("Prometheus Menubar\n{detail}"),
+    })
+}
+
+/// Keeps only the leading unit of a duration for the compact tray icon,
+/// e.g. `3h24m` -> `3H`, `7d` -> `7D`.
+pub fn simplify_duration_for_tray(text: &str) -> String {
+    let digits_len = text.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    let digits: String = text.chars().take(digits_len).collect();
+    match text.chars().nth(digits_len) {
+        Some(unit) if !digits.is_empty() && unit.is_ascii_alphabetic() => {
+            format!("{digits}{}", unit.to_ascii_uppercase())
+        }
+        _ => text.to_ascii_uppercase(),
+    }
+}
+
+/// Formats a raw value into at most a few characters for the tiny tray icon.
+pub fn format_tray_value(value: f64) -> String {
+    if !value.is_finite() {
+        return "--".to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let abs = value.abs();
+    if abs >= 1e15 {
+        let exp = abs.log10().floor() as i32;
+        let mut exponent = exp;
+        let mut mantissa = value / 10f64.powi(exp);
+        if mantissa.abs() >= 9.5 {
+            mantissa = value / 10f64.powi(exp + 1);
+            exponent = exp + 1;
+        }
+        return format!("{mantissa:.0}E{exponent}");
+    }
+    if abs >= 1e3 {
+        let units = ["K", "M", "G", "T"];
+        let mut index = 0usize;
+        let mut scale = 1e3;
+        while index < units.len() - 1 && abs >= scale * 1e3 {
+            index += 1;
+            scale *= 1e3;
+        }
+        let mut scaled = value / scale;
+        if scaled.abs().round() >= 1000.0 && index < units.len() - 1 {
+            index += 1;
+            scale *= 1e3;
+            scaled = value / scale;
+            return format!("{scaled:.0}{}", units[index]);
+        }
+        let unit = units[index];
+        if scaled.abs() >= 10.0 {
+            return format!("{scaled:.0}{unit}");
+        }
+        let text = trim_decimal(format!("{scaled:.1}"));
+        if text.len() + unit.len() <= 4 {
+            return format!("{text}{unit}");
+        }
+        return format!("{scaled:.0}{unit}");
+    }
+
+    if abs >= 100.0 {
+        return format!("{value:.0}");
+    }
+    if abs >= 10.0 {
+        let candidate = trim_decimal(format!("{value:.1}"));
+        if candidate.len() <= 4 {
+            return candidate;
+        }
+        return format!("{value:.0}");
+    }
+    if abs >= 1.0 {
+        return trim_decimal(format!("{value:.1}"));
+    }
+    let candidate = trim_decimal(format!("{value:.2}"));
+    let candidate = if candidate.len() <= 4 {
+        candidate
+    } else {
+        trim_decimal(format!("{value:.1}"))
+    };
+    if candidate.is_empty() || candidate == "-" || candidate == "-0" {
+        "0".to_string()
+    } else {
+        candidate
+    }
+}
+
 pub fn format_age(updated_at: Option<Instant>, now: Instant) -> String {
     let Some(updated_at) = updated_at else {
         return "尚未更新".to_string();
@@ -962,6 +1166,90 @@ mod tests {
         assert!(results[1].starts_with("service_"));
         assert_eq!(results[2], "pod_service_quota_5h_reset_seconds");
         assert!(search_metric_names(&names, "  ").is_empty());
+    }
+
+    #[test]
+    fn formats_tray_values_and_durations() {
+        assert_eq!(format_tray_value(18.0), "18");
+        assert_eq!(format_tray_value(15843.717), "16K");
+        assert_eq!(format_tray_value(1_260_000.0), "1.3M");
+        assert_eq!(format_tray_value(0.126), "0.13");
+        assert_eq!(format_tray_value(-2.5), "-2.5");
+        assert_eq!(format_tray_value(f64::NAN), "--");
+        assert_eq!(simplify_duration_for_tray("3h24m"), "3H");
+        assert_eq!(simplify_duration_for_tray("7d"), "7D");
+        assert_eq!(simplify_duration_for_tray("45s"), "45S");
+        assert_eq!(simplify_duration_for_tray("0m"), "0M");
+        assert_eq!(simplify_duration_for_tray("1d2h"), "1D");
+    }
+
+    #[test]
+    fn tray_indicator_uses_latest_metric_and_display_priority() {
+        let now = Instant::now();
+        let mut config = Config::default();
+        let empty = HashMap::new();
+        assert!(tray_indicator(&config, &empty, None, now).is_none());
+
+        config.metrics.push(MetricItem {
+            metric: "older".into(),
+            ..Default::default()
+        });
+        config.metrics.push(MetricItem {
+            metric: "latest".into(),
+            ..Default::default()
+        });
+        let mut values = HashMap::new();
+        values.insert(
+            "older".into(),
+            MetricValue::Value {
+                value: 1.0,
+                series_count: 1,
+            },
+        );
+        values.insert(
+            "latest".into(),
+            MetricValue::Value {
+                value: 15843.717,
+                series_count: 1,
+            },
+        );
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "16K");
+        assert!(indicator.tooltip.contains("latest"));
+
+        config.metrics.last_mut().unwrap().overlay = OverlayConfig {
+            enabled: true,
+            mode: Some(OverlayMode::RemainingTime),
+            field: "latest_reset_seconds".into(),
+            total_seconds: Some(18000),
+        };
+        values.insert(
+            "latest_reset_seconds".into(),
+            MetricValue::Value {
+                value: 12240.0,
+                series_count: 1,
+            },
+        );
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "3H");
+
+        config.metrics.last_mut().unwrap().display_type = DisplayType::Percentage;
+        values.insert(
+            "latest".into(),
+            MetricValue::Value {
+                value: 87.0,
+                series_count: 1,
+            },
+        );
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "13%");
+
+        config.metrics.last_mut().unwrap().overlay = OverlayConfig::default();
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "87%");
+
+        config.show_bar = true;
+        assert!(tray_indicator(&config, &values, Some(now), now).is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyWindowHandle, App, AsyncApp, Bounds, Entity, WindowBackgroundAppearance, WindowBounds,
@@ -9,12 +10,12 @@ use gpui::{
 
 use crate::bar::{BAR_MARGIN_X, BAR_MARGIN_Y, BarView, bar_layout};
 use crate::bar_settings::BarSettingsView;
-use crate::model::{AppEvent, AppState, BarPosition, TrayEvent};
+use crate::model::{AppEvent, AppState, BarPosition, TrayEvent, tray_indicator};
 use crate::network;
 use crate::overlay::OverlayView;
 use crate::platform;
 use crate::settings::SettingsView;
-use crate::tray::{self, TrayHandle};
+use crate::tray::{self, TrayContent, TrayHandle};
 
 pub const SETTINGS_SIZE: (f32, f32) = (1000.0, 720.0);
 pub const OVERLAY_SIZE: (f32, f32) = (540.0, 720.0);
@@ -67,6 +68,40 @@ pub fn start_app(cx: &mut App) {
         }
     })
     .detach();
+
+    // Tray indicator: reflect the latest metric whenever the floating bar is off.
+    if tray_available {
+        let tray_state = state.clone();
+        let tray_slot_ui = tray_slot.clone();
+        cx.spawn(async move |cx| {
+            let mut last_content = TrayContent::Brand;
+            loop {
+                let content = cx.update(|cx| {
+                    let state = tray_state.read(cx);
+                    match tray_indicator(
+                        &state.config,
+                        &state.values,
+                        state.updated_at,
+                        Instant::now(),
+                    ) {
+                        Some(indicator) => TrayContent::Indicator {
+                            text: indicator.text,
+                            tooltip: indicator.tooltip,
+                        },
+                        None => TrayContent::Brand,
+                    }
+                });
+                if content != last_content {
+                    if let Some(tray) = tray_slot_ui.borrow().as_ref() {
+                        tray.set_content(content.clone());
+                    }
+                    last_content = content;
+                }
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
+    }
 
     // Startup / terminate cleanup.
     let quit_tray = tray_slot.clone();
