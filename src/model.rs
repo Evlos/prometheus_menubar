@@ -871,8 +871,9 @@ fn overlay_detail_for_tray(display: &OverlayDisplay) -> String {
 /// Returns the icon text and tooltip for the tray when the floating bar is off.
 ///
 /// The most recently added metric is used. Percentage display shows the primary
-/// progress percentage; value display shows the overlay result when enabled,
-/// otherwise the raw metric value.
+/// progress percentage, switching to the simplified remaining time when the
+/// displayed progress reaches 100%; value display shows the overlay result when
+/// enabled, otherwise the raw metric value.
 pub fn tray_indicator(
     config: &Config,
     values: &HashMap<String, MetricValue>,
@@ -891,18 +892,27 @@ pub fn tray_indicator(
                 (format!("{pct:.0}%"), format!("{} · {pct:.1}%", item.metric))
             }
             Some(ProgressDisplay::Dual { used, elapsed }) => {
+                let remaining = match evaluate_overlay(&item.overlay, values, updated_at, now) {
+                    OverlayDisplay::Ready(remaining) => Some(remaining),
+                    _ => None,
+                };
                 let mut detail = format!(
                     "{} · 已用 {:.0}% · 已过 {:.0}%",
                     item.metric,
                     used * 100.0,
                     elapsed * 100.0
                 );
-                if let OverlayDisplay::Ready(remaining) =
-                    evaluate_overlay(&item.overlay, values, updated_at, now)
-                {
+                if let Some(remaining) = &remaining {
                     detail.push_str(&format!(" · 剩余 {}", remaining.remaining_text));
                 }
-                (format!("{:.0}%", used * 100.0), detail)
+                let percentage = format!("{:.0}%", used * 100.0);
+                let text = match &remaining {
+                    Some(remaining) if percentage == "100%" => {
+                        simplify_duration_for_tray(&remaining.remaining_text)
+                    }
+                    _ => percentage,
+                };
+                (text, detail)
             }
             None => {
                 let overlay = evaluate_overlay(&item.overlay, values, updated_at, now);
@@ -1244,6 +1254,34 @@ mod tests {
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
         assert_eq!(indicator.text, "13%");
 
+        values.insert(
+            "latest".into(),
+            MetricValue::Value {
+                value: 1.0,
+                series_count: 1,
+            },
+        );
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "99%");
+
+        values.insert(
+            "latest".into(),
+            MetricValue::Value {
+                value: 0.0,
+                series_count: 1,
+            },
+        );
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "3H");
+        assert!(indicator.tooltip.contains("已用 100%"));
+
+        values.insert(
+            "latest".into(),
+            MetricValue::Value {
+                value: 87.0,
+                series_count: 1,
+            },
+        );
         config.metrics.last_mut().unwrap().overlay = OverlayConfig::default();
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
         assert_eq!(indicator.text, "87%");
