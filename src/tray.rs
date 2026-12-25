@@ -1,4 +1,7 @@
 #[cfg(not(windows))]
+use crate::model::AppEvent;
+
+#[cfg(not(windows))]
 pub struct TrayHandle;
 
 #[cfg(not(windows))]
