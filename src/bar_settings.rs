@@ -1,5 +1,5 @@
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
+    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Subscription, Window, div, prelude::*, px, relative,
 };
 
@@ -67,6 +67,15 @@ impl BarSettingsView {
         if event.button == MouseButton::Left {
             self.set_opacity_from_x(event.position.x, cx);
         }
+    }
+
+    fn on_slider_click(
+        &mut self,
+        event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_opacity_from_x(event.position().x, cx);
     }
 
     fn on_slider_mouse_move(
@@ -401,6 +410,7 @@ impl Render for BarSettingsView {
                         cx.listener(Self::on_slider_mouse_down),
                     )
                     .on_mouse_move(cx.listener(Self::on_slider_mouse_move))
+                    .on_click(cx.listener(Self::on_slider_click))
                     .child(
                         div()
                             .w_full()
