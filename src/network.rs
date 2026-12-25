@@ -272,7 +272,7 @@ fn fetch_values_and_send(url: &str, fields: &[String], event_tx: &async_channel:
 }
 
 // ---------------------------------------------------------------------------
-// WinHTTP transport (Windows-native TLS, no extra runtime dependency)
+// HTTP transport: WinHTTP on Windows, rustls-backed ureq elsewhere
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -444,8 +444,28 @@ fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
 }
 
 #[cfg(not(windows))]
-fn http_get(_url: &str) -> Result<(u16, Vec<u8>), String> {
-    Err("当前构建仅支持 Windows（WinHTTP）".to_string())
+fn http_get(url: &str) -> Result<(u16, Vec<u8>), String> {
+    use std::io::Read;
+    use std::time::Duration;
+
+    const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
+
+    let response = match ureq::get(url).timeout(Duration::from_secs(15)).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(_, response)) => response,
+        Err(err) => return Err(format!("网络请求失败：{err}")),
+    };
+    let status = response.status();
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_BODY_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|err| format!("读取响应失败：{err}"))?;
+    if body.len() as u64 > MAX_BODY_BYTES {
+        return Err("响应内容超过 32 MB 上限".to_string());
+    }
+    Ok((status, body))
 }
 
 #[cfg(test)]

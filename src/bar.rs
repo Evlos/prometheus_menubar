@@ -23,8 +23,8 @@ const PAD_BOTTOM: f32 = 8.0;
 const LOGO_SIZE: f32 = 30.0;
 const PILL_GAP: f32 = 10.0;
 const DIVIDER_W: f32 = 1.0;
-pub const BAR_MARGIN_RIGHT: f32 = 8.0;
-pub const BAR_MARGIN_BOTTOM: f32 = 6.0;
+pub const BAR_MARGIN_X: f32 = 8.0;
+pub const BAR_MARGIN_Y: f32 = 6.0;
 
 pub struct BarLayout {
     pub window_width: f32,
@@ -108,7 +108,7 @@ impl BarView {
 impl Render for BarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_window(window);
-        let (items, count) = {
+        let (items, count, opacity) = {
             let state = self.state.read(cx);
             if state.config.metrics.is_empty() {
                 return div().size_full().into_any_element();
@@ -120,7 +120,7 @@ impl Render for BarView {
                 .iter()
                 .map(|item| bar_vm(item, &state, now, &theme))
                 .collect();
-            (items, state.config.metrics.len())
+            (items, state.config.metrics.len(), state.config.bar_opacity)
         };
 
         let layout = bar_layout(count);
@@ -164,6 +164,7 @@ impl Render for BarView {
             .bg(theme.bar_bg)
             .border_1()
             .border_color(theme.bar_border)
+            .opacity(opacity)
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,

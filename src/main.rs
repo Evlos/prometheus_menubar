@@ -2,6 +2,7 @@
 
 mod app_controller;
 mod bar;
+mod bar_settings;
 mod model;
 mod network;
 mod overlay;

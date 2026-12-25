@@ -34,7 +34,7 @@ pub struct Theme {
     pub bar_bg: Rgba,
     pub bar_border: Rgba,
     pub bar_track: Rgba,
-    /// the reference design style bars: quota used (pink) and elapsed time (green).
+    /// Dual progress bars: quota used (pink) and elapsed time (green).
     pub quota_bar: Rgba,
     pub time_bar: Rgba,
     pub popover_bg: Rgba,

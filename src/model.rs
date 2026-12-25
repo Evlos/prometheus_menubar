@@ -9,17 +9,87 @@ use serde::{Deserialize, Serialize};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
 
+pub const BAR_OPACITY_MIN: f32 = 0.2;
+pub const BAR_OPACITY_MAX: f32 = 1.0;
+pub const BAR_OPACITY_STEP: f32 = 0.05;
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BarPosition {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
+}
+
+impl BarPosition {
+    pub const ALL: [BarPosition; 4] = [
+        BarPosition::TopLeft,
+        BarPosition::TopRight,
+        BarPosition::BottomLeft,
+        BarPosition::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BarPosition::TopLeft => "左上角",
+            BarPosition::TopRight => "右上角",
+            BarPosition::BottomLeft => "左下角",
+            BarPosition::BottomRight => "右下角",
+        }
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub prometheus_url: String,
-    /// The floating taskbar strip starts hidden; users enable it from settings.
+    /// The floating taskbar strip starts hidden; users enable it from the
+    /// floating bar settings window.
     pub show_bar: bool,
+    pub bar_position: BarPosition,
+    pub bar_opacity: f32,
     pub metrics: Vec<MetricItem>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            prometheus_url: String::new(),
+            show_bar: false,
+            bar_position: BarPosition::BottomRight,
+            bar_opacity: BAR_OPACITY_MAX,
+            metrics: Vec::new(),
+        }
+    }
+}
+
+fn clamp_bar_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(BAR_OPACITY_MIN, BAR_OPACITY_MAX)
+    } else {
+        BAR_OPACITY_MAX
+    }
+}
+
+/// Clamps an opacity to the supported range and snaps it to the slider step.
+pub fn normalize_bar_opacity(opacity: f32) -> f32 {
+    let clamped = clamp_bar_opacity(opacity);
+    let steps = (clamped / BAR_OPACITY_STEP).round();
+    (steps * BAR_OPACITY_STEP).clamp(BAR_OPACITY_MIN, BAR_OPACITY_MAX)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -228,7 +298,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(cmd_tx: Sender<NetCommand>) -> Self {
         let path = config_path();
-        let (config, mut save_error) = load_config(&path);
+        let (mut config, mut save_error) = load_config(&path);
+        config.bar_opacity = normalize_bar_opacity(config.bar_opacity);
         let names_state = if config.prometheus_url.trim().is_empty() {
             NamesState::Idle
         } else {
@@ -367,6 +438,25 @@ impl AppState {
             return;
         }
         self.config.show_bar = show;
+        self.save();
+        cx.notify();
+    }
+
+    pub fn set_bar_position(&mut self, position: BarPosition, cx: &mut Context<Self>) {
+        if self.config.bar_position == position {
+            return;
+        }
+        self.config.bar_position = position;
+        self.save();
+        cx.notify();
+    }
+
+    pub fn set_bar_opacity(&mut self, opacity: f32, cx: &mut Context<Self>) {
+        let opacity = normalize_bar_opacity(opacity);
+        if (self.config.bar_opacity - opacity).abs() < 0.0005 {
+            return;
+        }
+        self.config.bar_opacity = opacity;
         self.save();
         cx.notify();
     }
@@ -555,9 +645,9 @@ pub enum ProgressDisplay {
 /// Progress bar data when a metric uses the percentage display type.
 ///
 /// A plain metric is treated as its own 0..=100 percentage. When overlaying
-/// "remaining time", the quota bar mirrors the reference design: it fills by used
-/// quota (`100 - remaining_percent`), while the time bar fills by elapsed
-/// time and stays visible behind the quota segment.
+/// "remaining time", the quota bar fills by used quota
+/// (`100 - remaining_percent`), while the time bar fills by elapsed time and
+/// stays visible behind the quota segment.
 pub fn percentage_progress(
     metric: &str,
     overlay: &OverlayConfig,
@@ -713,7 +803,8 @@ pub fn format_number(value: f64) -> String {
     }
 }
 
-/// Formats a duration in seconds similarly to the reference design's `duration formatting`.
+/// Formats a duration in seconds as a compact human-readable string
+/// (for example `4h24m` or `7d`).
 pub fn format_duration(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "0m".to_string();
@@ -888,7 +979,41 @@ mod tests {
         )
         .unwrap();
         assert!(!config.show_bar);
+        assert_eq!(config.bar_position, BarPosition::BottomRight);
+        assert_eq!(config.bar_opacity, BAR_OPACITY_MAX);
         assert_eq!(config.metrics[0].display_type, DisplayType::Value);
+    }
+
+    #[test]
+    fn serializes_floating_bar_settings_and_sanitizes_opacity() {
+        let config = Config {
+            show_bar: true,
+            bar_position: BarPosition::TopLeft,
+            bar_opacity: 0.6,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: Config = serde_json::from_str(&json).unwrap();
+        assert!(restored.show_bar);
+        assert_eq!(restored.bar_position, BarPosition::TopLeft);
+        assert!((restored.bar_opacity - 0.6).abs() < 0.0001);
+
+        assert!((normalize_bar_opacity(0.0) - BAR_OPACITY_MIN).abs() < 0.0001);
+        assert!((normalize_bar_opacity(2.5) - BAR_OPACITY_MAX).abs() < 0.0001);
+        assert!((normalize_bar_opacity(0.73) - 0.75).abs() < 0.0001);
+        assert!((normalize_bar_opacity(f32::NAN) - BAR_OPACITY_MAX).abs() < 0.0001);
+
+        let corners = [
+            BarPosition::TopLeft,
+            BarPosition::TopRight,
+            BarPosition::BottomLeft,
+            BarPosition::BottomRight,
+        ];
+        assert_eq!(BarPosition::ALL, corners);
+        assert!(BarPosition::TopLeft.is_top() && BarPosition::TopLeft.is_left());
+        assert!(BarPosition::TopRight.is_top() && !BarPosition::TopRight.is_left());
+        assert!(!BarPosition::BottomLeft.is_top() && BarPosition::BottomLeft.is_left());
+        assert!(!BarPosition::BottomRight.is_top() && !BarPosition::BottomRight.is_left());
     }
 
     #[test]

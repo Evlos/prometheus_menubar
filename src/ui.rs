@@ -157,9 +157,9 @@ pub fn progress_bar(fraction: f32, theme: &Theme, height: f32) -> Div {
         )
 }
 
-/// Renders a single bar, or two bars sharing one track. The second bar is
-/// the reference design's quota-used / elapsed-time comparison: the quota segment
-/// starts at the left, and the elapsed-time segment continues behind it.
+/// Renders a single bar, or two bars sharing one track. The second bar shows
+/// the quota-used / elapsed-time comparison: the quota segment starts at the
+/// left, and the elapsed-time segment continues behind it.
 pub fn progress_visual(progress: ProgressDisplay, theme: &Theme, height: f32) -> Div {
     match progress {
         ProgressDisplay::Single { fraction } => progress_bar(fraction, theme, height),

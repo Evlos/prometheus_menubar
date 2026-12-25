@@ -7,8 +7,9 @@ use gpui::{
     WindowKind, WindowOptions, point, prelude::*, px, size,
 };
 
-use crate::bar::{BAR_MARGIN_BOTTOM, BAR_MARGIN_RIGHT, BarView, bar_layout};
-use crate::model::{AppEvent, AppState, TrayEvent};
+use crate::bar::{BAR_MARGIN_X, BAR_MARGIN_Y, BarView, bar_layout};
+use crate::bar_settings::BarSettingsView;
+use crate::model::{AppEvent, AppState, BarPosition, TrayEvent};
 use crate::network;
 use crate::overlay::OverlayView;
 use crate::platform;
@@ -17,13 +18,15 @@ use crate::tray::{self, TrayHandle};
 
 pub const SETTINGS_SIZE: (f32, f32) = (1000.0, 720.0);
 pub const OVERLAY_SIZE: (f32, f32) = (540.0, 720.0);
+pub const BAR_SETTINGS_SIZE: (f32, f32) = (540.0, 620.0);
 
 #[derive(Clone, Default)]
 pub struct WindowSlots {
     pub settings: Rc<RefCell<Option<AnyWindowHandle>>>,
     pub overlay: Rc<RefCell<Option<AnyWindowHandle>>>,
     pub bar: Rc<RefCell<Option<AnyWindowHandle>>>,
-    pub bar_layout_key: Rc<Cell<(u32, u32)>>,
+    pub bar_settings: Rc<RefCell<Option<AnyWindowHandle>>>,
+    pub bar_layout_key: Rc<Cell<(u32, u32, BarPosition)>>,
 }
 
 pub fn start_app(cx: &mut App) {
@@ -118,27 +121,29 @@ pub fn start_app(cx: &mut App) {
 }
 
 async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &WindowSlots) {
-    let count = cx.update(|cx| {
+    let (count, position) = cx.update(|cx| {
         let state = state.read(cx);
-        if state.config.show_bar {
+        let count = if state.config.show_bar {
             state.config.metrics.len()
         } else {
             0
-        }
+        };
+        (count, state.config.bar_position)
     });
     let existing = slots.bar.borrow().clone();
+    let empty_key = (0, 0, BarPosition::default());
 
     if count == 0 {
         if let Some(handle) = existing {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         *slots.bar.borrow_mut() = None;
-        slots.bar_layout_key.set((0, 0));
+        slots.bar_layout_key.set(empty_key);
         return;
     }
 
     let layout = bar_layout(count);
-    let layout_key = (layout.window_width as u32, layout.window_height as u32);
+    let layout_key = (layout.window_width as u32, layout.window_height as u32, position);
     if let Some(handle) = existing {
         if slots.bar_layout_key.get() == layout_key {
             return;
@@ -148,17 +153,23 @@ async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &Wi
         // exact bounds always lays out cleanly.
         let _ = handle.update(cx, |_, window, _| window.remove_window());
         *slots.bar.borrow_mut() = None;
-        slots.bar_layout_key.set((0, 0));
+        slots.bar_layout_key.set(empty_key);
     }
     let bounds = cx.update(|cx| {
         let window_size = size(px(layout.window_width), px(layout.window_height));
         if let Some(display) = cx.primary_display() {
             let visible = display.visible_bounds();
-            let origin = point(
-                visible.right() - px(layout.window_width) - px(BAR_MARGIN_RIGHT),
-                visible.bottom() - px(layout.window_height) - px(BAR_MARGIN_BOTTOM),
-            );
-            Bounds::new(origin, window_size)
+            let x = if position.is_left() {
+                visible.left() + px(BAR_MARGIN_X)
+            } else {
+                visible.right() - px(layout.window_width) - px(BAR_MARGIN_X)
+            };
+            let y = if position.is_top() {
+                visible.top() + px(BAR_MARGIN_Y)
+            } else {
+                visible.bottom() - px(layout.window_height) - px(BAR_MARGIN_Y)
+            };
+            Bounds::new(point(x, y), window_size)
         } else {
             Bounds::centered(None, window_size, cx)
         }
@@ -191,11 +202,12 @@ async fn sync_bar_window(cx: &mut AsyncApp, state: &Entity<AppState>, slots: &Wi
                 if let Some(hwnd) = platform::configure_bar_window(window) {
                     platform::position_bar_window(
                         hwnd,
+                        position,
                         layout.window_width,
                         layout.window_height,
                         window.scale_factor(),
-                        BAR_MARGIN_RIGHT,
-                        BAR_MARGIN_BOTTOM,
+                        BAR_MARGIN_X,
+                        BAR_MARGIN_Y,
                     );
                 }
                 window.refresh();
@@ -260,6 +272,61 @@ pub async fn open_settings_window(
         }
         Err(err) => {
             eprintln!("failed to open settings window: {err:#}");
+            false
+        }
+    }
+}
+
+pub async fn open_bar_settings_window(
+    cx: &mut AsyncApp,
+    state: Entity<AppState>,
+    slots: WindowSlots,
+) -> bool {
+    let existing = slots.bar_settings.borrow().clone();
+    if let Some(any) = existing {
+        if let Some(handle) = any.downcast::<BarSettingsView>()
+            && handle
+                .update(cx, |_, window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                })
+                .is_ok()
+        {
+            return true;
+        }
+        *slots.bar_settings.borrow_mut() = None;
+    }
+
+    let window_size = size(px(BAR_SETTINGS_SIZE.0), px(BAR_SETTINGS_SIZE.1));
+    let bounds = cx.update(|cx| Bounds::centered(None, window_size, cx));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("悬浮窗设置".into()),
+            ..Default::default()
+        }),
+        window_background: WindowBackgroundAppearance::MicaBackdrop,
+        is_resizable: false,
+        is_minimizable: false,
+        ..Default::default()
+    };
+
+    let build_state = state.clone();
+    match cx
+        .open_window(options, move |window, cx| {
+            let view = cx.new(|cx| BarSettingsView::new(build_state, window, cx));
+            view.update(cx, |view, cx| view.focus_initial(window, cx));
+            view
+        })
+        .await
+    {
+        Ok(handle) => {
+            *slots.bar_settings.borrow_mut() = Some(handle.into());
+            cx.update(|cx| cx.activate(true));
+            true
+        }
+        Err(err) => {
+            eprintln!("failed to open floating bar settings window: {err:#}");
             false
         }
     }

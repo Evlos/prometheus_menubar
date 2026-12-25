@@ -1,5 +1,7 @@
 use gpui::Window;
 
+use crate::model::BarPosition;
+
 #[cfg(windows)]
 pub fn hwnd_from_window(window: &Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -53,16 +55,17 @@ pub fn configure_bar_window(_window: &Window) -> Option<isize> {
     None
 }
 
-/// Places the bar above the taskbar at the bottom-right corner of its monitor's
-/// work area. Logical sizes are scaled by the window's DPI scale factor.
+/// Places the bar in the configured corner of its monitor's work area.
+/// Logical sizes and margins are scaled by the window's DPI scale factor.
 #[cfg(windows)]
 pub fn position_bar_window(
     hwnd: isize,
+    position: BarPosition,
     logical_width: f32,
     logical_height: f32,
     scale: f32,
-    margin_right: f32,
-    margin_bottom: f32,
+    margin_x: f32,
+    margin_y: f32,
 ) {
     use std::ffi::c_void;
     use std::mem::size_of;
@@ -86,10 +89,18 @@ pub fn position_bar_window(
         let work: RECT = info.rcWork;
         let width = (logical_width * scale).round() as i32;
         let height = (logical_height * scale).round() as i32;
-        let right_margin = (margin_right * scale).round() as i32;
-        let bottom_margin = (margin_bottom * scale).round() as i32;
-        let mut x = work.right - width - right_margin;
-        let mut y = work.bottom - height - bottom_margin;
+        let margin_x = (margin_x * scale).round() as i32;
+        let margin_y = (margin_y * scale).round() as i32;
+        let mut x = if position.is_left() {
+            work.left + margin_x
+        } else {
+            work.right - width - margin_x
+        };
+        let mut y = if position.is_top() {
+            work.top + margin_y
+        } else {
+            work.bottom - height - margin_y
+        };
         if x < work.left {
             x = work.left;
         }
@@ -111,10 +122,11 @@ pub fn position_bar_window(
 #[cfg(not(windows))]
 pub fn position_bar_window(
     _hwnd: isize,
+    _position: BarPosition,
     _logical_width: f32,
     _logical_height: f32,
     _scale: f32,
-    _margin_right: f32,
-    _margin_bottom: f32,
+    _margin_x: f32,
+    _margin_y: f32,
 ) {
 }

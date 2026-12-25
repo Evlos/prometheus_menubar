@@ -5,7 +5,7 @@ use gpui::{
     deferred, div, prelude::*, px,
 };
 
-use crate::app_controller::{WindowSlots, open_overlay_window};
+use crate::app_controller::{WindowSlots, open_bar_settings_window, open_overlay_window};
 use crate::model::{
     AppState, DisplayType, MetricItem, NamesState, OverlayDisplay, ProgressDisplay, RawState,
     evaluate_overlay, format_age, percentage_progress, raw_state, search_metric_names,
@@ -15,7 +15,6 @@ use crate::theme::{MONO_FONT, Theme, UI_FONT, UI_FONT_DISPLAY};
 use crate::ui::{
     ICON_CHART, ICON_GLOBE, ICON_LAYERS, ICON_REFRESH, ICON_SEARCH, ICON_TRASH, app_logo, card,
     chip, icon, primary_button, progress_visual, section_label, status_dot, subtle_icon_button,
-    switch,
 };
 
 const MAX_SUGGESTIONS: usize = 8;
@@ -258,10 +257,13 @@ impl SettingsView {
         self.state.update(cx, |state, cx| state.refresh_now(cx));
     }
 
-    fn toggle_show_bar(&mut self, cx: &mut Context<Self>) {
-        let current = self.state.read(cx).config.show_bar;
-        self.state
-            .update(cx, |state, cx| state.set_show_bar(!current, cx));
+    fn open_bar_settings(&mut self, cx: &mut Context<Self>) {
+        let state = self.state.clone();
+        let slots = self.slots.clone();
+        cx.spawn(async move |_, cx| {
+            open_bar_settings_window(cx, state, slots).await;
+        })
+        .detach();
     }
 
     fn toggle_display(&mut self, metric: &str, cx: &mut Context<Self>) {
@@ -305,7 +307,6 @@ impl Render for SettingsView {
             names_count,
             suggestions,
             total_matches,
-            show_bar,
         ) = {
             let state = self.state.read(cx);
             let rows: Vec<RowVm> = state
@@ -376,7 +377,6 @@ impl Render for SettingsView {
                 state.names.len(),
                 suggestions,
                 total_matches,
-                state.config.show_bar,
             )
         };
 
@@ -532,28 +532,62 @@ impl Render for SettingsView {
             )
             .child(
                 div()
-                    .id("refresh-btn")
-                    .h(px(34.))
-                    .px(px(12.))
-                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .bg(theme.control_bg)
-                    .border_1()
-                    .border_color(theme.control_border)
-                    .hover(|style| style.bg(theme.control_hover))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
-                    .child(icon(ICON_REFRESH, theme.text_secondary, 14.))
+                    .gap(px(8.))
+                    .flex_none()
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(if refreshing { "刷新中…" } else { "刷新" }),
+                            .id("bar-settings-btn")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .bg(theme.control_bg)
+                            .border_1()
+                            .border_color(theme.control_border)
+                            .hover(|style| style.bg(theme.control_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_bar_settings(cx)))
+                            .child(icon(ICON_LAYERS, theme.text_secondary, 14.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child("悬浮窗设置"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("refresh-btn")
+                            .h(px(34.))
+                            .px(px(12.))
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(6.))
+                            .bg(theme.control_bg)
+                            .border_1()
+                            .border_color(theme.control_border)
+                            .hover(|style| style.bg(theme.control_hover))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)))
+                            .child(icon(ICON_REFRESH, theme.text_secondary, 14.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.text)
+                                    .child(if refreshing { "刷新中…" } else { "刷新" }),
+                            ),
                     ),
             );
 
@@ -641,40 +675,14 @@ impl Render for SettingsView {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(section_label(&theme, "已添加的指标"))
-                    .child(chip(
-                        "metric-count",
-                        row_elements.len().to_string(),
-                        theme.text_secondary,
-                        theme.hover_bg,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
-                    .flex_none()
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_muted)
-                            .child("悬浮窗"),
-                    )
-                    .child(
-                        switch("show-bar-switch", show_bar, &theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_show_bar(cx))),
-                    ),
-            );
+            .gap(px(8.))
+            .child(section_label(&theme, "已添加的指标"))
+            .child(chip(
+                "metric-count",
+                row_elements.len().to_string(),
+                theme.text_secondary,
+                theme.hover_bg,
+            ));
 
         let list_content: AnyElement = if row_elements.is_empty() {
             div()
