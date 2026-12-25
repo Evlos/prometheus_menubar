@@ -81,3 +81,51 @@ jobs:
           name: ${{ matrix.artifact }}
           path: target/${{ matrix.target }}/release/${{ matrix.bin }}
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Package release assets
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          assets = [
+              ("prometheus-menubar-windows-x64", "prometheus-menubar.exe", "prometheus-menubar-windows-x64.zip", "zip"),
+              ("prometheus-menubar-linux-x64", "prometheus-menubar", "prometheus-menubar-linux-x64.tar.gz", "tar"),
+              ("prometheus-menubar-macos-arm64", "prometheus-menubar", "prometheus-menubar-macos-arm64.tar.gz", "tar"),
+              ("prometheus-menubar-macos-x64", "prometheus-menubar", "prometheus-menubar-macos-x64.tar.gz", "tar"),
+          ]
+          for artifact, binary, output, kind in assets:
+              source = Path("dist") / artifact / binary
+              if not source.is_file():
+                  raise SystemExit(f"missing build artifact: {source}")
+              target = Path("dist") / output
+              if kind == "zip":
+                  with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+                      archive.write(source, arcname=binary)
+              else:
+                  with tarfile.open(target, "w:gz") as archive:
+                      archive.add(source, arcname=binary)
+              print(f"packaged {target} ({target.stat().st_size} bytes)")
+          PY
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/prometheus-menubar-windows-x64.zip
+            dist/prometheus-menubar-linux-x64.tar.gz
+            dist/prometheus-menubar-macos-arm64.tar.gz
+            dist/prometheus-menubar-macos-x64.tar.gz
