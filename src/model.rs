@@ -835,10 +835,15 @@ pub fn format_duration(seconds: f64) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrayIndicator {
     pub text: String,
     pub tooltip: String,
+    /// Elapsed fraction (0..=1) for the bottom bar while a remaining-time
+    /// overlay is active.
+    pub time_progress: Option<f32>,
+    /// Remaining percentage (0..=100) used to tint the icon background.
+    pub remaining_percent: Option<f32>,
 }
 
 fn raw_detail_for_tray(
@@ -868,12 +873,16 @@ fn overlay_detail_for_tray(display: &OverlayDisplay) -> String {
     }
 }
 
-/// Returns the icon text and tooltip for the tray when the floating bar is off.
+/// Returns the icon text, tooltip and visual hints for the tray when the
+/// floating bar is off.
 ///
-/// The most recently added metric is used. Percentage display shows the primary
-/// progress percentage, switching to the simplified remaining time when the
-/// displayed progress reaches 100%; value display shows the overlay result when
-/// enabled, otherwise the raw metric value.
+/// The most recently added metric is used. The text always reflects the metric
+/// value (percentage display shows the metric's own remaining percentage, value
+/// display shows the formatted raw value). When a remaining-time overlay is
+/// active, `time_progress` carries the elapsed-time fraction for the bottom
+/// bar. `remaining_percent` carries the percentage used to tint the background
+/// (100% pink, 0% green), preferring the metric percentage and falling back to
+/// the remaining time share for value display.
 pub fn tray_indicator(
     config: &Config,
     values: &HashMap<String, MetricValue>,
@@ -884,98 +893,80 @@ pub fn tray_indicator(
         return None;
     }
     let item = config.metrics.last()?;
-
-    let (text, detail) = if item.display_type == DisplayType::Percentage {
-        match percentage_progress(&item.metric, &item.overlay, values, updated_at, now) {
-            Some(ProgressDisplay::Single { fraction }) => {
-                let pct = fraction * 100.0;
-                (format!("{pct:.0}%"), format!("{} · {pct:.1}%", item.metric))
-            }
-            Some(ProgressDisplay::Dual { used, elapsed }) => {
-                let remaining = match evaluate_overlay(&item.overlay, values, updated_at, now) {
-                    OverlayDisplay::Ready(remaining) => Some(remaining),
-                    _ => None,
-                };
-                let mut detail = format!(
-                    "{} · 已用 {:.0}% · 已过 {:.0}%",
-                    item.metric,
-                    used * 100.0,
-                    elapsed * 100.0
-                );
-                if let Some(remaining) = &remaining {
-                    detail.push_str(&format!(" · 剩余 {}", remaining.remaining_text));
-                }
-                let percentage = format!("{:.0}%", used * 100.0);
-                let text = match &remaining {
-                    Some(remaining) if percentage == "100%" => {
-                        simplify_duration_for_tray(&remaining.remaining_text)
-                    }
-                    _ => percentage,
-                };
-                (text, detail)
-            }
-            None => {
-                let overlay = evaluate_overlay(&item.overlay, values, updated_at, now);
-                let detail = if !item.overlay.enabled {
-                    raw_detail_for_tray(config, values, &item.metric)
-                } else {
-                    match overlay {
-                        OverlayDisplay::Ready(_) => "指标值暂无数据".to_string(),
-                        other => overlay_detail_for_tray(&other),
-                    }
-                };
-                ("--".to_string(), format!("{} · {detail}", item.metric))
-            }
-        }
-    } else if item.overlay.enabled {
-        match evaluate_overlay(&item.overlay, values, updated_at, now) {
-            OverlayDisplay::Ready(remaining) => {
-                let text = simplify_duration_for_tray(&remaining.remaining_text);
-                let detail = format!(
-                    "{} · 剩余 {}（已过 {:.0}%）",
-                    item.metric, remaining.remaining_text, remaining.elapsed_pct
-                );
-                (text, detail)
-            }
-            other => (
-                "--".to_string(),
-                format!("{} · {}", item.metric, overlay_detail_for_tray(&other)),
-            ),
-        }
-    } else {
-        match values.get(&item.metric) {
-            Some(MetricValue::Value { value, .. }) if value.is_finite() => (
-                format_tray_value(*value),
-                format!("{} · {}", item.metric, format_number(*value)),
-            ),
-            _ => (
-                "--".to_string(),
-                format!(
-                    "{} · {}",
-                    item.metric,
-                    raw_detail_for_tray(config, values, &item.metric)
-                ),
-            ),
-        }
+    let overlay = evaluate_overlay(&item.overlay, values, updated_at, now);
+    let raw_value = match values.get(&item.metric) {
+        Some(MetricValue::Value { value, .. }) if value.is_finite() => Some(*value),
+        _ => None,
     };
+
+    let mut remaining_percent = None;
+    let (text, mut detail) = match (item.display_type, raw_value) {
+        (DisplayType::Percentage, Some(value)) => {
+            let pct = value.clamp(0.0, 100.0) as f32;
+            remaining_percent = Some(pct);
+            (
+                format!("{pct:.0}%"),
+                format!("{} · {pct:.1}%", item.metric),
+            )
+        }
+        (DisplayType::Value, Some(value)) => (
+            format_tray_value(value),
+            format!("{} · {}", item.metric, format_number(value)),
+        ),
+        (_, None) => (
+            "--".to_string(),
+            format!(
+                "{} · {}",
+                item.metric,
+                raw_detail_for_tray(config, values, &item.metric)
+            ),
+        ),
+    };
+
+    if item.overlay.enabled {
+        match &overlay {
+            OverlayDisplay::Ready(remaining) => {
+                if let (DisplayType::Percentage, Some(pct)) =
+                    (item.display_type, remaining_percent)
+                {
+                    detail.push_str(&format!(
+                        " · 已用 {:.0}% · 已过 {:.0}% · 剩余 {}",
+                        100.0 - pct,
+                        remaining.elapsed_pct,
+                        remaining.remaining_text
+                    ));
+                } else {
+                    detail.push_str(&format!(
+                        " · 剩余 {}（已过 {:.0}%）",
+                        remaining.remaining_text, remaining.elapsed_pct
+                    ));
+                }
+            }
+            other => {
+                detail.push_str(&format!(" · {}", overlay_detail_for_tray(other)));
+            }
+        }
+    }
+
+    let time_overlay =
+        item.overlay.enabled && item.overlay.mode == Some(OverlayMode::RemainingTime);
+    let time_progress = time_overlay.then(|| match &overlay {
+        OverlayDisplay::Ready(remaining) => (remaining.elapsed_pct / 100.0).clamp(0.0, 1.0),
+        _ => 0.0,
+    });
+
+    if remaining_percent.is_none() {
+        if let OverlayDisplay::Ready(remaining) = &overlay {
+            remaining_percent = Some((100.0 - remaining.elapsed_pct).clamp(0.0, 100.0));
+        }
+    }
 
     Some(TrayIndicator {
         text,
         tooltip: format!("Prometheus Menubar\n{detail}"),
+        time_progress,
+        remaining_percent,
     })
-}
-
-/// Keeps only the leading unit of a duration for the compact tray icon,
-/// e.g. `3h24m` -> `3H`, `7d` -> `7D`.
-pub fn simplify_duration_for_tray(text: &str) -> String {
-    let digits_len = text.chars().take_while(|ch| ch.is_ascii_digit()).count();
-    let digits: String = text.chars().take(digits_len).collect();
-    match text.chars().nth(digits_len) {
-        Some(unit) if !digits.is_empty() && unit.is_ascii_alphabetic() => {
-            format!("{digits}{}", unit.to_ascii_uppercase())
-        }
-        _ => text.to_ascii_uppercase(),
-    }
 }
 
 /// Formats a raw value into at most a few characters for the tiny tray icon.
@@ -1186,11 +1177,6 @@ mod tests {
         assert_eq!(format_tray_value(0.126), "0.13");
         assert_eq!(format_tray_value(-2.5), "-2.5");
         assert_eq!(format_tray_value(f64::NAN), "--");
-        assert_eq!(simplify_duration_for_tray("3h24m"), "3H");
-        assert_eq!(simplify_duration_for_tray("7d"), "7D");
-        assert_eq!(simplify_duration_for_tray("45s"), "45S");
-        assert_eq!(simplify_duration_for_tray("0m"), "0M");
-        assert_eq!(simplify_duration_for_tray("1d2h"), "1D");
     }
 
     #[test]
@@ -1226,6 +1212,8 @@ mod tests {
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
         assert_eq!(indicator.text, "16K");
         assert!(indicator.tooltip.contains("latest"));
+        assert_eq!(indicator.time_progress, None);
+        assert_eq!(indicator.remaining_percent, None);
 
         config.metrics.last_mut().unwrap().overlay = OverlayConfig {
             enabled: true,
@@ -1241,7 +1229,10 @@ mod tests {
             },
         );
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
-        assert_eq!(indicator.text, "3H");
+        assert_eq!(indicator.text, "16K");
+        assert_eq!(indicator.time_progress, Some(0.32));
+        assert_eq!(indicator.remaining_percent, Some(68.0));
+        assert!(indicator.tooltip.contains("剩余 3h24m"));
 
         config.metrics.last_mut().unwrap().display_type = DisplayType::Percentage;
         values.insert(
@@ -1252,7 +1243,11 @@ mod tests {
             },
         );
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
-        assert_eq!(indicator.text, "13%");
+        assert_eq!(indicator.text, "87%");
+        assert_eq!(indicator.time_progress, Some(0.32));
+        assert_eq!(indicator.remaining_percent, Some(87.0));
+        assert!(indicator.tooltip.contains("已用 13%"));
+        assert!(indicator.tooltip.contains("已过 32%"));
 
         values.insert(
             "latest".into(),
@@ -1262,7 +1257,8 @@ mod tests {
             },
         );
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
-        assert_eq!(indicator.text, "99%");
+        assert_eq!(indicator.text, "1%");
+        assert_eq!(indicator.time_progress, Some(0.32));
 
         values.insert(
             "latest".into(),
@@ -1272,8 +1268,15 @@ mod tests {
             },
         );
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
-        assert_eq!(indicator.text, "3H");
+        assert_eq!(indicator.text, "0%");
+        assert_eq!(indicator.remaining_percent, Some(0.0));
         assert!(indicator.tooltip.contains("已用 100%"));
+
+        values.remove("latest_reset_seconds");
+        let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
+        assert_eq!(indicator.text, "0%");
+        assert_eq!(indicator.time_progress, Some(0.0));
+        assert_eq!(indicator.remaining_percent, Some(0.0));
 
         values.insert(
             "latest".into(),
@@ -1285,6 +1288,8 @@ mod tests {
         config.metrics.last_mut().unwrap().overlay = OverlayConfig::default();
         let indicator = tray_indicator(&config, &values, Some(now), now).unwrap();
         assert_eq!(indicator.text, "87%");
+        assert_eq!(indicator.time_progress, None);
+        assert_eq!(indicator.remaining_percent, Some(87.0));
 
         config.show_bar = true;
         assert!(tray_indicator(&config, &values, Some(now), now).is_none());

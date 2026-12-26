@@ -87,6 +87,8 @@ pub fn start_app(cx: &mut App) {
                         Some(indicator) => TrayContent::Indicator {
                             text: indicator.text,
                             tooltip: indicator.tooltip,
+                            time_progress: indicator.time_progress,
+                            remaining_percent: indicator.remaining_percent,
                         },
                         None => TrayContent::Brand,
                     }

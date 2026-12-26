@@ -1,7 +1,38 @@
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Remaining-percentage background endpoints: 100% remaining is pink, 0% green.
+#[cfg_attr(not(windows), allow(dead_code))]
+const TRAY_FULL_REMAINING: (u8, u8, u8) = (0xD9, 0x4F, 0x9E);
+#[cfg_attr(not(windows), allow(dead_code))]
+const TRAY_EMPTY_REMAINING: (u8, u8, u8) = (0x28, 0xA8, 0x4B);
+
+/// Interpolates the tray background tint for a remaining percentage.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn tray_tint(remaining_percent: f32) -> (u8, u8, u8) {
+    let t = if remaining_percent.is_finite() {
+        (remaining_percent / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (r0, g0, b0) = TRAY_EMPTY_REMAINING;
+    let (r1, g1, b1) = TRAY_FULL_REMAINING;
+    let lerp = |a: u8, b: u8| {
+        (a as f32 + (b as f32 - a as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum TrayContent {
     Brand,
-    Indicator { text: String, tooltip: String },
+    Indicator {
+        text: String,
+        tooltip: String,
+        /// Elapsed fraction (0..=1) drawn as the 2px bottom bar.
+        time_progress: Option<f32>,
+        /// Remaining percentage (0..=100) that tints the icon background.
+        remaining_percent: Option<f32>,
+    },
 }
 
 #[cfg(not(windows))]
@@ -48,7 +79,7 @@ mod windows_tray {
     };
 
     use crate::model::{AppEvent, TrayEvent};
-    use crate::tray::TrayContent;
+    use crate::tray::{TrayContent, tray_tint};
 
     const TRAY_UID: u32 = 1;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -66,7 +97,25 @@ mod windows_tray {
         LazyLock::new(|| Mutex::new(None));
     static CURRENT_TOOLTIP: LazyLock<Mutex<String>> =
         LazyLock::new(|| Mutex::new(DEFAULT_TOOLTIP.to_string()));
-    static RENDERED_TEXT: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+    static RENDERED_VISUAL: LazyLock<Mutex<Option<IconVisual>>> =
+        LazyLock::new(|| Mutex::new(None));
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct IconVisual {
+        text: Option<String>,
+        time_progress: Option<f32>,
+        remaining_percent: Option<f32>,
+    }
+
+    impl IconVisual {
+        fn brand() -> Self {
+            Self {
+                text: None,
+                time_progress: None,
+                remaining_percent: None,
+            }
+        }
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -247,28 +296,30 @@ mod windows_tray {
     }
 
     fn apply_tray_content(hwnd: HWND, content: TrayContent) {
-        let (text, tooltip) = match content {
-            TrayContent::Brand => (None, DEFAULT_TOOLTIP.to_string()),
-            TrayContent::Indicator { text, tooltip } => (Some(text), tooltip),
+        let (visual, tooltip) = match content {
+            TrayContent::Brand => (IconVisual::brand(), DEFAULT_TOOLTIP.to_string()),
+            TrayContent::Indicator {
+                text,
+                tooltip,
+                time_progress,
+                remaining_percent,
+            } => (
+                IconVisual {
+                    text: Some(text),
+                    time_progress,
+                    remaining_percent,
+                },
+                tooltip,
+            ),
         };
-        let text_changed = RENDERED_TEXT
+        let visual_changed = RENDERED_VISUAL
             .lock()
-            .map(|mut slot| {
-                if *slot == text {
-                    false
-                } else {
-                    *slot = text.clone();
-                    true
-                }
-            })
+            .map(|slot| slot.as_ref() != Some(&visual))
             .unwrap_or(false);
 
         let old_icon = TRAY_HICON.load(Ordering::Relaxed) as *mut c_void;
-        let hicon = if text_changed {
-            let new_icon = match &text {
-                Some(text) => create_text_icon(text),
-                None => create_tray_icon(),
-            };
+        let hicon = if visual_changed {
+            let new_icon = create_icon(&visual);
             if new_icon.is_null() {
                 return;
             }
@@ -286,12 +337,15 @@ mod windows_tray {
                 Shell_NotifyIconW(NIM_ADD, &data);
             }
         }
-        if text_changed {
+        if visual_changed {
             TRAY_HICON.store(hicon as isize, Ordering::Relaxed);
             if !old_icon.is_null() {
                 unsafe {
                     DestroyIcon(old_icon);
                 }
+            }
+            if let Ok(mut slot) = RENDERED_VISUAL.lock() {
+                *slot = Some(visual);
             }
         }
         if let Ok(mut slot) = CURRENT_TOOLTIP.lock() {
@@ -394,7 +448,7 @@ mod windows_tray {
     }
 
     // -----------------------------------------------------------------------
-    // Programmatic icon creation (rounded orange tile + white metric bars)
+    // Programmatic icon creation (rounded tile, text, bottom time bar)
     // -----------------------------------------------------------------------
 
     fn in_rounded_rect(
@@ -430,15 +484,55 @@ mod windows_tray {
             || in_rounded_rect(x, y, 19.6, 17.0, 24.0, 25.0, 1.4)
     }
 
-    fn tile_color(x: f32, y: f32) -> (u8, u8, u8) {
+    fn blend(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+        let channel = |from: u8, to: u8| {
+            (from as f32 + (to as f32 - from as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        (channel(a.0, b.0), channel(a.1, b.1), channel(a.2, b.2))
+    }
+
+    fn tile_gradient(remaining_percent: Option<f32>) -> ((u8, u8, u8), (u8, u8, u8)) {
+        match remaining_percent {
+            Some(pct) => {
+                let base = tray_tint(pct);
+                (
+                    blend(base, (255, 255, 255), 0.10),
+                    blend(base, (0, 0, 0), 0.12),
+                )
+            }
+            None => ((0xF2, 0x6B, 0x3A), (0xD9, 0x48, 0x1F)),
+        }
+    }
+
+    fn tile_color(x: f32, y: f32, gradient: ((u8, u8, u8), (u8, u8, u8))) -> (u8, u8, u8) {
         let t = ((x - 1.0) / 30.0 * 0.55 + (y - 1.0) / 30.0 * 0.45).clamp(0.0, 1.0);
-        let top = (0xF2u8, 0x6Bu8, 0x3Au8);
-        let bottom = (0xD9u8, 0x48u8, 0x1Fu8);
-        (
-            (top.0 as f32 + (bottom.0 as f32 - top.0 as f32) * t) as u8,
-            (top.1 as f32 + (bottom.1 as f32 - top.1 as f32) * t) as u8,
-            (top.2 as f32 + (bottom.2 as f32 - top.2 as f32) * t) as u8,
-        )
+        blend(gradient.0, gradient.1, t)
+    }
+
+    // 2px-tall elapsed-time bar along the bottom of the tile. The x range stays
+    // inside the rounded bottom corners so every sample is fully covered.
+    const BAR_TOP: f32 = 28.0;
+    const BAR_BOTTOM: f32 = 30.0;
+    const BAR_LEFT: f32 = 4.25;
+    const BAR_RIGHT: f32 = 27.75;
+
+    fn bar_color(x: f32, y: f32, progress: f32, tile: (u8, u8, u8)) -> (u8, u8, u8) {
+        if y < BAR_TOP || y >= BAR_BOTTOM || x < BAR_LEFT || x >= BAR_RIGHT {
+            return tile;
+        }
+        let progress = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_edge = BAR_LEFT + (BAR_RIGHT - BAR_LEFT) * progress;
+        if x <= fill_edge {
+            (255, 255, 255)
+        } else {
+            blend(tile, (255, 255, 255), 0.30)
+        }
     }
 
     struct TextLayout {
@@ -519,17 +613,14 @@ mod windows_tray {
     }
 
     fn create_tray_icon() -> *mut c_void {
-        create_icon_with_text(None)
+        create_icon(&IconVisual::brand())
     }
 
-    fn create_text_icon(text: &str) -> *mut c_void {
-        create_icon_with_text(Some(text))
-    }
-
-    fn create_icon_with_text(text: Option<&str>) -> *mut c_void {
+    fn create_icon(visual: &IconVisual) -> *mut c_void {
         const SIZE: usize = 32;
         const SAMPLES: usize = 4;
-        let layout = text.and_then(text_layout);
+        let layout = visual.text.as_deref().and_then(text_layout);
+        let gradient = tile_gradient(visual.remaining_percent);
         let mut xor = vec![0u8; SIZE * SIZE * 4];
         let mut and_mask = vec![0u8; SIZE * SIZE / 8];
 
@@ -546,16 +637,19 @@ mod windows_tray {
                         if !inside_tile(fx, fy) {
                             continue;
                         }
+                        let tile = tile_color(fx, fy, gradient);
                         let (r, g, b) = if let Some(layout) = &layout {
                             if text_hit(layout, fx, fy) {
                                 (255, 255, 255)
+                            } else if let Some(progress) = visual.time_progress {
+                                bar_color(fx, fy, progress, tile)
                             } else {
-                                tile_color(fx, fy)
+                                tile
                             }
                         } else if inside_bars(fx, fy) {
                             (255, 255, 255)
                         } else {
-                            tile_color(fx, fy)
+                            tile
                         };
                         r_sum += r as u32;
                         g_sum += g as u32;
@@ -594,3 +688,24 @@ mod windows_tray {
 
 #[cfg(windows)]
 pub use windows_tray::{TrayHandle, spawn};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_tint_runs_from_pink_at_full_remaining_to_green_at_zero() {
+        assert_eq!(tray_tint(100.0), TRAY_FULL_REMAINING);
+        assert_eq!(tray_tint(0.0), TRAY_EMPTY_REMAINING);
+        assert_eq!(tray_tint(150.0), TRAY_FULL_REMAINING);
+        assert_eq!(tray_tint(-10.0), TRAY_EMPTY_REMAINING);
+        assert_eq!(tray_tint(f32::NAN), TRAY_EMPTY_REMAINING);
+
+        let mid = tray_tint(50.0);
+        assert!(mid.0 > TRAY_EMPTY_REMAINING.0 && mid.0 < TRAY_FULL_REMAINING.0);
+        assert!(mid.2 > TRAY_EMPTY_REMAINING.2 && mid.2 < TRAY_FULL_REMAINING.2);
+        assert!(TRAY_FULL_REMAINING.0 > TRAY_FULL_REMAINING.1);
+        assert!(TRAY_FULL_REMAINING.2 > TRAY_FULL_REMAINING.1);
+        assert!(TRAY_EMPTY_REMAINING.1 > TRAY_EMPTY_REMAINING.0);
+    }
+}
